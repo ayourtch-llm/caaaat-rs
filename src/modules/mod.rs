@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod avatar;
 pub mod blocks;
+pub mod bucket_config;
 pub mod conv3d;
 pub mod dit;
 pub mod dit_block;
