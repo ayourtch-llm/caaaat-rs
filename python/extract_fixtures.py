@@ -1511,6 +1511,150 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_dit():
+    """Top-level LongCatVideoAvatarTransformer3DModel — text-to-video forward
+    with pre-prepared audio_hidden_states (we bypass the audio preprocessing
+    pipeline for this commit and pin the block-stack composition first)."""
+    _patch_attention_for_dense()
+    from longcat_video.modules.avatar.longcat_video_dit_avatar import (
+        LongCatVideoAvatarTransformer3DModel,
+    )
+
+    print("[avatar_dit]")
+    cases = [
+        # (hidden, depth, num_heads, mlp_ratio, adaln_dim, caption_ch, output_dim,
+        #  B, T, H, W, M_text, M_audio, vae_scale)
+        (32, 2, 2, 4, 16, 16, 24, 1, 2, 4, 4, 5, 6, 4),
+    ]
+    for (
+        hidden, depth, n_heads, mlp_ratio, adaln_dim,
+        caption_ch, output_dim, b, t, h, w, m_text, m_audio, vae_scale,
+    ) in cases:
+        _set_seed(hidden * 100 + depth * 10 + n_heads + b + t + h + w + m_text + m_audio)
+        model = LongCatVideoAvatarTransformer3DModel(
+            in_channels=16,
+            out_channels=16,
+            hidden_size=hidden,
+            depth=depth,
+            num_heads=n_heads,
+            caption_channels=caption_ch,
+            mlp_ratio=mlp_ratio,
+            adaln_tembed_dim=adaln_dim,
+            frequency_embedding_size=128,
+            patch_size=(1, 2, 2),
+            enable_flashattn3=False,
+            enable_flashattn2=False,
+            enable_xformers=True,
+            enable_bsa=False,
+            bsa_params=None,
+            cp_split_hw=[1, 1],
+            text_tokens_zero_pad=False,
+            audio_window=5,
+            audio_block=5,
+            audio_channel=8,
+            intermediate_dim=8,
+            output_dim=output_dim,
+            context_tokens=m_audio,
+            vae_scale=vae_scale,
+            audio_prenorm=False,
+            class_range=24,
+            class_interval=4,
+        ).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.copy_(torch.randn_like(p) * 0.02)
+
+        # Inputs: latent volume, scalar timestep, text cond, pre-built audio.
+        x = torch.randn(b, 16, t, h, w, dtype=torch.float32)
+        timestep = torch.randn(b, dtype=torch.float32) * 100.0
+        enc = torch.randn(b, 1, m_text, caption_ch, dtype=torch.float32)
+        # Pre-built audio_hidden_states in the (B*T, M, C) shape the block sees.
+        # We can't easily synthesize this from audio_embs without running the
+        # whole preprocessing pipeline; the upstream forward bakes that
+        # together with the block stack. To pin just the block stack we
+        # monkey-patch the forward to skip the audio preprocessing.
+        audio_hidden = torch.randn(b * t, m_audio, output_dim, dtype=torch.float32)
+
+        # Monkey-patch the model's forward to consume pre-built audio_hidden.
+        # We replicate the *body* of the upstream forward minus the audio
+        # rearrange dance, so the fixture pins the structural composition
+        # (x_embedder → t_embedder → y_embedder → blocks → final_layer →
+        #  unpatchify) plus block-level audio consumption.
+        import types
+        from einops import rearrange
+
+        def patched_forward(self, hidden_states, timestep, encoder_hidden_states,
+                            audio_hidden_states, **_):
+            B, _, T, H, W = hidden_states.shape
+            N_t = T // self.patch_size[0]
+            N_h = H // self.patch_size[1]
+            N_w = W // self.patch_size[2]
+
+            if len(timestep.shape) == 1:
+                timestep = timestep.unsqueeze(1).expand(-1, N_t)
+
+            dtype = self.x_embedder.proj.weight.dtype
+            hidden_states = hidden_states.to(dtype)
+            timestep = timestep.to(dtype)
+            encoder_hidden_states = encoder_hidden_states.to(dtype)
+
+            hidden_states = self.x_embedder(hidden_states)
+            import torch.amp as amp
+            with amp.autocast(device_type='cuda', dtype=torch.float32):
+                t_emb = self.t_embedder(timestep.float().flatten(), dtype=torch.float32).reshape(B, N_t, -1)
+            encoder_hidden_states = self.y_embedder(encoder_hidden_states)
+
+            # No encoder_attention_mask in this fixture.
+            y_seqlens = [encoder_hidden_states.shape[2]] * encoder_hidden_states.shape[0]
+            encoder_hidden_states = encoder_hidden_states.squeeze(1).view(1, -1, hidden_states.shape[-1])
+            # No CP split.
+
+            for block in self.blocks:
+                hidden_states = block(
+                    hidden_states, encoder_hidden_states, t_emb, y_seqlens,
+                    (N_t, N_h, N_w),
+                    0,        # num_cond_latents (t2v)
+                    False,    # return_kv
+                    None,     # kv_cache
+                    False,    # skip_crs_attn
+                    None,     # num_ref_latents
+                    audio_hidden_states,
+                    None, None, None, None,
+                )
+            hidden_states = self.final_layer(hidden_states, t_emb, (N_t, N_h, N_w))
+            hidden_states = self.unpatchify(hidden_states, N_t, N_h, N_w)
+            return hidden_states.to(torch.float32)
+
+        model.forward = types.MethodType(patched_forward, model)
+        with torch.no_grad():
+            out = model.forward(x, timestep, enc, audio_hidden)
+
+        # Use a flat key→tensor dict like the existing fixtures so callers
+        # can drive VarBuilder::from_tensors and walk the model tree.
+        tensors = _save_state_dict("model", model, {
+            "in_x": x,
+            "in_timestep": timestep,
+            "in_enc": enc,
+            "in_audio_hidden": audio_hidden,
+            "out_y": out.float(),
+            "meta_hidden": _i64(hidden),
+            "meta_depth": _i64(depth),
+            "meta_num_heads": _i64(n_heads),
+            "meta_mlp_ratio": _i64(mlp_ratio),
+            "meta_adaln_dim": _i64(adaln_dim),
+            "meta_caption_ch": _i64(caption_ch),
+            "meta_output_dim": _i64(output_dim),
+            "meta_b_t_h_w": _i64(b, t, h, w),
+            "meta_m_text": _i64(m_text),
+            "meta_m_audio": _i64(m_audio),
+            "meta_vae_scale": _i64(vae_scale),
+        })
+        _save(
+            f"avatar_dit/t2v_h{hidden}_d{depth}_b{b}_t{t}_y{h}_x{w}",
+            tensors,
+        )
+
+
 def extract_avatar_dit_block():
     # Patch the base MultiHeadCrossAttention (text cross-attn) to use dense
     # torch SDPA — the upstream variable-length path needs xformers.ops.fmha
@@ -1815,6 +1959,7 @@ LAYERS = {
     "avatar_audio_proj": extract_avatar_audio_proj,
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
     "avatar_dit_block": extract_avatar_dit_block,
+    "avatar_dit": extract_avatar_dit,
 }
 
 

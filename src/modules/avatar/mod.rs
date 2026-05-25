@@ -23,9 +23,10 @@
 //!     `tests/avatar_attention.rs` pins that.
 //!   - `blocks`: `AudioProjModel`.
 //!   - `dit_block`: `LongCatAvatarSingleStreamBlock` (audio-conditioned).
-//!   - (more to come)
+//!   - `dit`: top-level `LongCatVideoAvatarTransformer3D`.
 
 pub mod attention;
 pub mod blocks;
+pub mod dit;
 pub mod dit_block;
 pub mod rope_3d;
