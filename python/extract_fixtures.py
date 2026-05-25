@@ -1396,7 +1396,7 @@ def extract_autoencoder():
     from longcat_video.modules.autoencoder_kl_wan import AutoencoderKLWan
 
     print("[autoencoder]")
-    for is_residual in [False]:
+    for is_residual in [False, True]:
         suffix = "residual" if is_residual else "vanilla"
         _set_seed(31415 + int(is_residual))
         vae = AutoencoderKLWan(

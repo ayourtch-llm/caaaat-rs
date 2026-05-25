@@ -54,3 +54,8 @@ fn check_roundtrip(rel: &str, is_residual: bool) {
 fn vae_roundtrip_vanilla() {
     check_roundtrip("autoencoder/roundtrip_vanilla", false);
 }
+
+#[test]
+fn vae_roundtrip_residual() {
+    check_roundtrip("autoencoder/roundtrip_residual", true);
+}
