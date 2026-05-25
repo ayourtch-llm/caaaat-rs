@@ -85,6 +85,109 @@ pub fn prepare_t2v_latents(
     Tensor::randn(0.0_f32, 1.0_f32, shape, device)
 }
 
+/// LongCat-Video t2v pipeline constants. Matches the upstream's
+/// `AutoencoderKLWan.config` defaults for `vae_scale_factor_temporal`,
+/// `vae_scale_factor_spatial`, `z_dim`, `latents_mean`, `latents_std`.
+#[derive(Debug, Clone)]
+pub struct T2VConfig {
+    pub vae_scale_temporal: usize,
+    pub vae_scale_spatial: usize,
+    pub num_channels_latents: usize,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl T2VConfig {
+    /// The shipped LongCat-Video VAE config (z_dim=16, temporal=4, spatial=8).
+    pub fn longcat_defaults() -> Self {
+        Self {
+            vae_scale_temporal: 4,
+            vae_scale_spatial: 8,
+            num_channels_latents: 16,
+            latents_mean: vec![
+                -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134,
+                -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+            ],
+            latents_std: vec![
+                2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526,
+                2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+            ],
+        }
+    }
+}
+
+/// End-to-end t2v orchestration with pre-encoded text embeddings.
+///
+/// This is the Rust translation of `LongCatVideoPipeline.generate_t2v`'s
+/// body, minus the prompt-tokenization/encoding step (which belongs to
+/// the tokenizer + UMT5 integration task — call those separately and
+/// pass the resulting `(B, 1, M, d_model)` tensors here).
+///
+/// Steps:
+///   1. Configure scheduler with `t2v_sigmas_linspace`.
+///   2. Prepare random latents (or use the supplied ones).
+///   3. Concatenate `[negative, positive]` embeds along dim 0.
+///   4. Run `denoise_t2v` (CFG-Zero + negation).
+///   5. Decode via `decode_video`.
+///
+/// Returns frames `(B, T, H, W, C)` in `[0, 1]`.
+pub fn generate_t2v_with_embeds(
+    dit: &LongCatVideoTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_inference_steps: usize,
+    guidance_scale: f64,
+    use_distill: bool,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+) -> Result<Tensor> {
+    if use_distill {
+        candle_core::bail!(
+            "generate_t2v_with_embeds: use_distill=true is not yet supported (LoRA + distill schedule pending)"
+        );
+    }
+
+    let batch_size = prompt_embeds.dim(0)?;
+
+    // 1. Scheduler timesteps (non-distill linspace).
+    let sigmas = t2v_sigmas_linspace(num_inference_steps);
+    scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+
+    // 2. Prepare initial latents.
+    let latents = match initial_latents {
+        Some(l) => l.clone(),
+        None => prepare_t2v_latents(
+            batch_size,
+            cfg.num_channels_latents,
+            height,
+            width,
+            num_frames,
+            cfg.vae_scale_temporal,
+            cfg.vae_scale_spatial,
+            device,
+        )?,
+    };
+
+    // 3. Concatenate [negative, positive] for CFG along dim 0.
+    let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?;
+
+    // 4. Denoise (production CFG-Zero + sign-flip loop).
+    let trajectory = denoise_t2v(dit, scheduler, &latents, &prompt_embeds_cat, guidance_scale)?;
+    let final_latents = trajectory
+        .last()
+        .expect("trajectory has at least 1 element")
+        .clone();
+
+    // 5. Decode + postprocess.
+    decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std)
+}
+
 /// Final frame postprocess applied after VAE decode. Mirrors
 /// `VideoProcessor.postprocess_video` (with the inner `VaeImageProcessor.postprocess`):
 ///
