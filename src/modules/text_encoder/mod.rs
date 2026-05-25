@@ -7,6 +7,7 @@
 //! own `relative_attention_bias` embedding (T5 shares the first block's
 //! across all layers).
 
+pub mod umt5;
 pub mod umt5_attention;
 pub mod umt5_block;
 pub mod umt5_blocks;

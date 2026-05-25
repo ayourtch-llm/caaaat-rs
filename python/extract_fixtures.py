@@ -2152,6 +2152,88 @@ def extract_text_encoder_relbias():
         )
 
 
+def extract_text_encoder_stack():
+    """End-to-end UMT5 encoder: embed_tokens + N blocks + final_layer_norm.
+
+    Generates a couple of tiny configs (small vocab, 2 layers) so the
+    fixture stays cheap; the LongCat checkpoint will reuse the exact same
+    state-dict topology, just larger.
+    """
+    from transformers.models.umt5.configuration_umt5 import UMT5Config
+    from transformers.models.umt5.modeling_umt5 import UMT5EncoderModel
+
+    print("[text_encoder_stack]")
+    cases = [
+        # (B, T, vocab, d_model, n_heads, d_kv, d_ff, num_layers, seed, mask?)
+        (1, 6, 100, 32, 4, 8, 64, 2, 600, False),
+        (2, 10, 200, 48, 4, 8, 96, 3, 601, True),
+    ]
+    for b, t, vocab, d_model, n_heads, d_kv, d_ff, num_layers, seed, use_mask in cases:
+        _set_seed(seed)
+        cfg = UMT5Config(
+            vocab_size=vocab,
+            d_model=d_model,
+            d_kv=d_kv,
+            num_heads=n_heads,
+            d_ff=d_ff,
+            num_layers=num_layers,
+            relative_attention_num_buckets=32,
+            relative_attention_max_distance=128,
+            dropout_rate=0.0,
+            is_decoder=False,
+            tie_word_embeddings=True,
+        )
+        model = UMT5EncoderModel(cfg)
+        model.eval()
+        # Randomize layer-norm weights (default = ones) to exercise the
+        # affine multiplication; HF's _init_weights also re-seeds them.
+        with torch.no_grad():
+            for block_i in model.encoder.block:
+                block_i.layer[0].layer_norm.weight.copy_(
+                    torch.randn_like(block_i.layer[0].layer_norm.weight)
+                )
+                block_i.layer[-1].layer_norm.weight.copy_(
+                    torch.randn_like(block_i.layer[-1].layer_norm.weight)
+                )
+            model.encoder.final_layer_norm.weight.copy_(
+                torch.randn_like(model.encoder.final_layer_norm.weight)
+            )
+
+        input_ids = torch.randint(0, vocab, (b, t), dtype=torch.long)
+        if use_mask:
+            mask = torch.ones(b, t, dtype=torch.long)
+            mask[:, t // 2 :] = 0  # back-half padding on every row
+        else:
+            mask = None
+
+        with torch.no_grad():
+            out = model(input_ids=input_ids, attention_mask=mask)
+        last_hidden = out.last_hidden_state
+
+        tensors = {
+            "in_input_ids": input_ids.to(torch.int64).contiguous(),
+            "out_last_hidden": last_hidden.float().contiguous(),
+            "meta_b": _i64(b),
+            "meta_t": _i64(t),
+            "meta_vocab": _i64(vocab),
+            "meta_d_model": _i64(d_model),
+            "meta_n_heads": _i64(n_heads),
+            "meta_d_kv": _i64(d_kv),
+            "meta_d_ff": _i64(d_ff),
+            "meta_num_layers": _i64(num_layers),
+        }
+        if use_mask:
+            tensors["in_attn_mask"] = mask.to(torch.int64).contiguous()
+
+        # Encoder state-dict — pull from model.encoder so the keys match
+        # the rooted-at-encoder VarBuilder in Rust.
+        for k, p in model.encoder.state_dict().items():
+            tensors[f"weight.{k}"] = p.detach().float().contiguous()
+
+        tag = f"b{b}_t{t}_v{vocab}_d{d_model}_l{num_layers}{'_m' if use_mask else ''}"
+        _save(f"text_encoder_stack/{tag}", tensors)
+
+
 def extract_text_encoder_block():
     """Single UMT5Block (encoder, is_decoder=False) with full
     has_relative_attention_bias=True attention + gated-GELU FF."""
@@ -2439,6 +2521,7 @@ LAYERS = {
     "text_encoder_layer_norm": extract_text_encoder_layer_norm,
     "text_encoder_layer_ff": extract_text_encoder_layer_ff,
     "text_encoder_block": extract_text_encoder_block,
+    "text_encoder_stack": extract_text_encoder_stack,
 }
 
 
