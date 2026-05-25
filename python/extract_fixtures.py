@@ -505,11 +505,70 @@ def extract_attention() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# LongCatSingleStreamBlock (DiT block: AdaLN self-attn + cross-attn + FFN)
+# ---------------------------------------------------------------------------
+
+
+def extract_dit_block() -> None:
+    _patch_attention_for_dense()
+    from longcat_video.modules.longcat_video_dit import LongCatSingleStreamBlock
+
+    print("[dit_block]")
+
+    # Small but realistic shapes. mlp_ratio is an int in the Python code
+    # (multiplied into hidden_size).
+    cases = [
+        # (hidden_size, num_heads, mlp_ratio, adaln_dim, B, T, H, W, M)
+        (64, 4, 4, 32, 1, 2, 4, 4, 8),
+        (96, 6, 4, 48, 2, 2, 4, 4, 12),
+    ]
+    for hidden_size, n_heads, mlp_ratio, adaln_dim, b, t, h, w, m in cases:
+        _set_seed(hidden_size + n_heads + b + t + h + w + m)
+        block = LongCatSingleStreamBlock(
+            hidden_size=hidden_size,
+            num_heads=n_heads,
+            mlp_ratio=mlp_ratio,
+            adaln_tembed_dim=adaln_dim,
+            cp_split_hw=(1, 1),
+        ).eval()
+        with torch.no_grad():
+            for p in block.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+
+        seq = t * h * w
+        x = torch.randn(b, seq, hidden_size, dtype=torch.float32)
+        # Cross-attention sees flat conditioning: cond is (1, B*M, C); y_seqlens=[M]*B.
+        y = torch.randn(1, b * m, hidden_size, dtype=torch.float32)
+        # adaLN takes t embedding shaped (B, T, adaln_dim).
+        t_emb = torch.randn(b, t, adaln_dim, dtype=torch.float32)
+
+        with torch.no_grad():
+            out = block(x, y, t_emb, [m] * b, (t, h, w))
+
+        _save(
+            f"dit_block/d{hidden_size}_h{n_heads}_m{mlp_ratio}_a{adaln_dim}_b{b}_t{t}_y{h}_x{w}_M{m}",
+            _save_state_dict(
+                "block",
+                block,
+                {
+                    "in_x": x,
+                    "in_y": y,
+                    "in_t": t_emb,
+                    "out": out.float(),
+                    "meta_dims": _i64(hidden_size, n_heads, mlp_ratio, adaln_dim),
+                    "meta_shape": _i64(b, t, h, w, m),
+                },
+            ),
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
     "blocks": extract_blocks,
     "attention": extract_attention,
+    "dit_block": extract_dit_block,
 }
 
 
