@@ -14,8 +14,10 @@ use tracing::{debug, info_span};
 
 use crate::modules::dit::LongCatVideoTransformer3D;
 use crate::modules::scheduler::FlowMatchEulerDiscreteScheduler;
+use crate::modules::text_encoder::umt5::Umt5EncoderStack;
 use crate::modules::vae::encoder_decoder::AutoencoderKLWan;
 use crate::modules::vae::gaussian::denormalize_latents;
+use crate::text_processing::Umt5Tokenizer;
 
 /// Latent tensor shape for a t2v request.
 ///
@@ -114,6 +116,138 @@ impl T2VConfig {
             ],
         }
     }
+}
+
+/// Output of [`encode_prompt`]: text embeds and attention masks for the
+/// positive and (optional) negative prompt, both at the layout the DiT
+/// expects.
+///
+/// `prompt_embeds` is `(B*num_videos_per_prompt, 1, T, d_model)` — the
+/// extra `1` is the "context tokens" axis the avatar variant uses for
+/// audio tokens and the base variant keeps for shape compatibility.
+/// `prompt_attention_mask` is the (B*num_videos_per_prompt, T) padding
+/// mask straight from the tokenizer.
+#[derive(Debug)]
+pub struct EncodedPrompt {
+    pub prompt_embeds: Tensor,
+    pub prompt_attention_mask: Tensor,
+    pub negative_prompt_embeds: Option<Tensor>,
+    pub negative_prompt_attention_mask: Option<Tensor>,
+}
+
+/// Mirrors `LongCatVideoPipeline.encode_prompt` (which itself wraps
+/// `_get_t5_prompt_embeds`):
+///
+/// 1. `prompt_clean` each input.
+/// 2. Tokenize with `padding="max_length"`, `truncation=True`,
+///    `add_special_tokens=True` to (B, T).
+/// 3. UMT5 encoder forward → `(B, T, d_model)`.
+/// 4. Cast to target `dtype`, reshape to `(B, 1, T, d_model)`.
+/// 5. Repeat across `num_videos_per_prompt` (NB: matches the
+///    `prompt_embeds.repeat(1, num_videos_per_prompt, 1)` then
+///    `view(B * NVP, 1, T, d)` Python flow).
+/// 6. If `negative_prompt` is supplied (or CFG is enabled with an empty
+///    default), repeat for the negative branch. The Python default
+///    negative is `""`; here the caller passes `Some("")` explicitly
+///    if they want that behavior.
+///
+/// `tokenizer` is `&mut` because `tokenize_padded` reconfigures
+/// per-call padding/truncation on the inner HF tokenizer.
+pub fn encode_prompt(
+    tokenizer: &mut Umt5Tokenizer,
+    text_encoder: &Umt5EncoderStack,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    num_videos_per_prompt: usize,
+    max_sequence_length: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<EncodedPrompt> {
+    assert!(num_videos_per_prompt >= 1, "num_videos_per_prompt must be >= 1");
+    let (pos_embeds, pos_mask) = encode_one(
+        tokenizer,
+        text_encoder,
+        &[prompt],
+        num_videos_per_prompt,
+        max_sequence_length,
+        device,
+        dtype,
+    )?;
+    let (neg_embeds, neg_mask) = match negative_prompt {
+        Some(neg) => {
+            let (e, m) = encode_one(
+                tokenizer,
+                text_encoder,
+                &[neg],
+                num_videos_per_prompt,
+                max_sequence_length,
+                device,
+                dtype,
+            )?;
+            (Some(e), Some(m))
+        }
+        None => (None, None),
+    };
+    Ok(EncodedPrompt {
+        prompt_embeds: pos_embeds,
+        prompt_attention_mask: pos_mask,
+        negative_prompt_embeds: neg_embeds,
+        negative_prompt_attention_mask: neg_mask,
+    })
+}
+
+fn encode_one(
+    tokenizer: &mut Umt5Tokenizer,
+    text_encoder: &Umt5EncoderStack,
+    prompts: &[&str],
+    num_videos_per_prompt: usize,
+    max_sequence_length: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    // 1+2: prompt_clean + tokenize. `tokenize_padded` already runs
+    // `prompt_clean` internally on each string.
+    let batch = tokenizer
+        .tokenize_padded(prompts, max_sequence_length, device)
+        .map_err(|e| candle_core::Error::Msg(format!("tokenize_padded: {e}")))?;
+    let input_ids = batch.input_ids; // (B, T) i64
+    let attention_mask = batch.attention_mask; // (B, T) i64
+
+    // 3: UMT5 forward. `embed_tokens` produces fp32; the encoder runs
+    // at fp32 internally regardless of caller dtype (matches HF's
+    // bfloat16 weights vs. fp32 intermediates pattern; the final cast
+    // happens in step 4).
+    let last_hidden_state = text_encoder.forward(&input_ids, Some(&attention_mask))?;
+
+    // 4: cast to caller dtype, reshape to (B, 1, T, d_model).
+    let (b, t, d) = last_hidden_state.dims3()?;
+    let cast = last_hidden_state.to_dtype(dtype)?;
+    let with_axis = cast.reshape((b, 1, t, d))?;
+
+    // 5: repeat across num_videos_per_prompt. The Python equivalent:
+    //   prompt_embeds = prompt_embeds.repeat(1, num_videos_per_prompt, 1)
+    //   prompt_embeds = prompt_embeds.view(B * NVP, 1, T, d_model)
+    //   mask is *not* repeated upstream (it stays (B, T)); the doubled-
+    //   batch concat that follows already handles NVP=1. We match this
+    //   for NVP=1 (the only value any LongCat demo passes) and only
+    //   tile for NVP>1 — and the matching mask tile so shapes stay
+    //   consistent for downstream concat.
+    let (final_embeds, final_mask) = if num_videos_per_prompt == 1 {
+        (with_axis, attention_mask)
+    } else {
+        // Repeat embeds along a new axis then collapse: (B,1,T,d) ->
+        // (B,NVP,T,d) -> (B*NVP,1,T,d).
+        let tiled_embeds = with_axis
+            .repeat(&[1, num_videos_per_prompt, 1, 1])?
+            .reshape((b * num_videos_per_prompt, 1, t, d))?;
+        // Mask tiles to (B*NVP, T).
+        let tiled_mask = attention_mask
+            .unsqueeze(1)?
+            .repeat(&[1, num_videos_per_prompt, 1])?
+            .reshape((b * num_videos_per_prompt, t))?;
+        (tiled_embeds, tiled_mask)
+    };
+    Ok((final_embeds, final_mask))
 }
 
 /// End-to-end t2v orchestration with pre-encoded text embeddings.
