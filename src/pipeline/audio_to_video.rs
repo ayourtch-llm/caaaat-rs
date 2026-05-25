@@ -511,3 +511,199 @@ pub fn denoise_ai2v(
     }
     Ok(latents)
 }
+
+// ---------------------------------------------------------------------------
+// generate_avc: video continuation. The trailing `num_cond_frames` of an
+// input video are VAE-encoded into `num_cond_latents` conditioning latent
+// frames and pinned at the head of the latent volume; the rest is
+// noise-initialized and denoised exactly like ai2v with `num_cond_latents > 1`.
+//
+// Mirrors `pipeline_longcat_video_avatar.py:1152-1516` (without
+// `use_kv_cache`, `ref_latent`, `ref_target_masks`, `use_vcond` —
+// see scope notes on the function).
+// ---------------------------------------------------------------------------
+
+/// End-to-end `generate_avc` (audio + prior video frames → continued video).
+///
+/// `cond_video_5d`: `(B, C=3, num_cond_frames, H, W)` preprocessed (normalized
+/// to `[-1, 1]`, resized + cropped to the target H/W). These are the
+/// *trailing* frames of the source video — the avc path uses them to
+/// anchor the start of the generated continuation. The caller is
+/// responsible for loading the source video, taking the last
+/// `num_cond_frames` frames, and normalizing.
+///
+/// `num_cond_frames` must satisfy `(num_cond_frames - 1) % vae_scale_temporal == 0`
+/// so it maps cleanly to `num_cond_latents = 1 + (num_cond_frames - 1) / vae_scale_temporal`
+/// latent frames after VAE encoding. The orchestrator validates this.
+///
+/// Other contracts are identical to [`generate_ai2v_with_embeds`]: text
+/// embeddings come pre-encoded, `audio_embs` is the windowed
+/// `(B, T_audio, 5, 5, audio_channel)` tensor, etc.
+///
+/// **Scope gap vs. the Python pipeline:** drops `use_kv_cache` (the
+/// avatar DiT doesn't yet implement KV cache), `ref_latent` (long-video
+/// reference-image insertion), `ref_target_masks` (multitalk-mode CFG),
+/// and `use_vcond` (the rarely-used "keep random noise in the cond
+/// slot" path). These land separately when needed.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_avc_with_embeds(
+    dit: &LongCatVideoAvatarTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    cond_video_5d: &Tensor,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_cond_frames: usize,
+    num_inference_steps: usize,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
+) -> Result<Tensor> {
+    let batch_size = prompt_embeds.dim(0)?;
+    if negative_prompt_embeds.dim(0)? != batch_size {
+        candle_core::bail!(
+            "negative_prompt_embeds batch ({}) must match prompt_embeds batch ({})",
+            negative_prompt_embeds.dim(0)?,
+            batch_size
+        );
+    }
+    if audio_embs.dim(0)? != batch_size {
+        candle_core::bail!(
+            "audio_embs batch ({}) must match prompt_embeds batch ({})",
+            audio_embs.dim(0)?,
+            batch_size
+        );
+    }
+    if cond_video_5d.dim(0)? != batch_size {
+        candle_core::bail!(
+            "cond_video_5d batch ({}) must match prompt_embeds batch ({})",
+            cond_video_5d.dim(0)?,
+            batch_size
+        );
+    }
+    if cond_video_5d.dim(2)? != num_cond_frames {
+        candle_core::bail!(
+            "cond_video_5d time dim ({}) must equal num_cond_frames ({})",
+            cond_video_5d.dim(2)?,
+            num_cond_frames
+        );
+    }
+    if num_cond_frames == 0 {
+        candle_core::bail!("avc: num_cond_frames must be >= 1");
+    }
+    if (num_cond_frames - 1) % cfg.vae_scale_temporal != 0 {
+        candle_core::bail!(
+            "avc: (num_cond_frames - 1) = {} must be divisible by vae_scale_temporal = {}",
+            num_cond_frames - 1,
+            cfg.vae_scale_temporal
+        );
+    }
+    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+        candle_core::bail!(
+            "generate_avc_with_embeds: prompt_attention_mask / \
+             negative_prompt_attention_mask not yet threaded through \
+             LongCatVideoAvatarTransformer3D. Pass None for now."
+        );
+    }
+
+    let num_cond_latents = 1 + (num_cond_frames - 1) / cfg.vae_scale_temporal;
+
+    // 1. VAE-encode the trailing source-video frames to conditioning latents.
+    //    Same `dist.mode()` / argmax choice as ai2v — upstream uses
+    //    `retrieve_latents(..., sample_mode="argmax")`.
+    let vid_cast = cond_video_5d.to_dtype(vae_dtype)?;
+    let enc_out = vae.encode(&vid_cast)?;
+    let dist = DiagonalGaussianDistribution::from_parameters(&enc_out)?;
+    let cond_latents_raw = dist.mode().clone();
+    let cond_latents =
+        normalize_latents(&cond_latents_raw, &cfg.latents_mean, &cfg.latents_std)?
+            .to_dtype(DType::F32)?;
+    let (cb, cc, t_cond, ch, cw) = cond_latents.dims5()?;
+    if t_cond != num_cond_latents {
+        candle_core::bail!(
+            "avc: VAE.encode produced {t_cond} cond latent frames, expected {num_cond_latents} \
+             (num_cond_frames={num_cond_frames}, vae_scale_temporal={})",
+            cfg.vae_scale_temporal
+        );
+    }
+
+    // 2. Sample/use initial latents at full target length, then pin the
+    //    leading `num_cond_latents` frames to the conditioning latents.
+    let latents_init = match initial_latents {
+        Some(l) => l.clone(),
+        None => prepare_t2v_latents(
+            batch_size,
+            cfg.num_channels_latents,
+            height,
+            width,
+            num_frames,
+            cfg.vae_scale_temporal,
+            cfg.vae_scale_spatial,
+            device,
+        )?,
+    };
+    let (b_lat, c_lat, n_t, h_lat, w_lat) = latents_init.dims5()?;
+    if c_lat != cfg.num_channels_latents {
+        candle_core::bail!(
+            "avc: initial_latents channel mismatch — got {c_lat}, expected {}",
+            cfg.num_channels_latents
+        );
+    }
+    if n_t <= num_cond_latents {
+        candle_core::bail!(
+            "avc: need at least {} latent frames (>{num_cond_latents} cond + 1+ noisy), got {n_t}",
+            num_cond_latents + 1
+        );
+    }
+    if (cb, cc, ch, cw) != (b_lat, c_lat, h_lat, w_lat) {
+        candle_core::bail!(
+            "avc: cond_latents shape ({cb},{cc},{ch},{cw}) doesn't match \
+             initial_latents non-time dims ({b_lat},{c_lat},{h_lat},{w_lat}). \
+             Check that cond_video_5d's batch + spatial dims line up with \
+             prompt_embeds batch and the (height, width) args."
+        );
+    }
+    let noise_tail = latents_init.narrow(2, num_cond_latents, n_t - num_cond_latents)?;
+    let latents = Tensor::cat(&[&cond_latents, &noise_tail], 2)?;
+
+    // 3. Doubled prompt + audio + unconditional pre-built tensors,
+    //    identical to ai2v/at2v.
+    let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?
+        .to_dtype(dit_dtype)?;
+    let audio_embs_cat = Tensor::cat(&[audio_embs, audio_embs], 0)?.to_dtype(dit_dtype)?;
+    let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
+    let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
+
+    // 4. Scheduler timesteps.
+    let sigmas = t2v_sigmas_linspace(num_inference_steps);
+    scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+
+    // 5. Reuse `denoise_ai2v` — it's already the generic
+    //    "pin first num_cond_latents frames, dual-CFG, only step trailing"
+    //    loop. avc is just ai2v with num_cond_latents > 1.
+    let final_latents = denoise_ai2v(
+        dit,
+        scheduler,
+        &latents,
+        &prompt_embeds_cat,
+        &neg_prompt_embeds_dit,
+        &audio_embs_cat,
+        &audio_uncond,
+        text_guidance_scale,
+        audio_guidance_scale,
+        dit_dtype,
+        num_cond_latents,
+    )?;
+
+    decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std, vae_dtype)
+}
