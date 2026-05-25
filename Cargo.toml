@@ -1,0 +1,38 @@
+[package]
+name = "caaaat-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust port of LongCat-Video inference, built on candle.rs"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# Default builds CPU-only — fastest iteration, no GPU toolchain required.
+# Accelerator backends are opt-in and additive; layer code stays
+# device-agnostic and routes through candle's `Device` abstraction.
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+serve = ["dep:axum", "dep:tower", "dep:tower-http"]
+
+[dependencies]
+candle-core = { version = "0.10", default-features = false }
+candle-nn = { version = "0.10", default-features = false }
+safetensors = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Optional — only pulled in when the `serve` feature is enabled.
+axum = { version = "0.8", optional = true }
+tower = { version = "0.5", optional = true }
+tower-http = { version = "0.6", optional = true, features = ["trace"] }
+
+[dev-dependencies]
+approx = "0.5"
