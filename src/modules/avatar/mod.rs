@@ -21,9 +21,11 @@
 //!     The avatar's own `Attention` class reduces to the base
 //!     `super::super::attention::Attention` on the text-to-video path —
 //!     `tests/avatar_attention.rs` pins that.
-//!   - `blocks`: `AudioProjModel` and the avatar DiT block.
+//!   - `blocks`: `AudioProjModel`.
+//!   - `dit_block`: `LongCatAvatarSingleStreamBlock` (audio-conditioned).
 //!   - (more to come)
 
 pub mod attention;
 pub mod blocks;
+pub mod dit_block;
 pub mod rope_3d;

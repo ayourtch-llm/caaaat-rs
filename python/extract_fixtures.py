@@ -1511,6 +1511,91 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_dit_block():
+    # Patch the base MultiHeadCrossAttention (text cross-attn) to use dense
+    # torch SDPA — the upstream variable-length path needs xformers.ops.fmha
+    # which the stub doesn't carry.
+    _patch_attention_for_dense()
+
+    from longcat_video.modules.avatar.longcat_video_dit_avatar import (
+        LongCatAvatarSingleStreamBlock,
+    )
+
+    print("[avatar_dit_block]")
+    # Match the avatar checkpoint config at a smaller scale.
+    cases = [
+        # (hidden_size, num_heads, mlp_ratio, adaln_tembed_dim, output_dim,
+        #  B, T, H, W, M_text, M_audio)
+        (32, 2, 4, 16, 24, 1, 2, 4, 4, 5, 6),
+        (64, 4, 4, 32, 32, 2, 2, 3, 3, 6, 4),
+    ]
+    for (
+        hidden, n_heads, mlp_ratio, adaln_dim, output_dim,
+        b, t, h, w, m_text, m_audio,
+    ) in cases:
+        _set_seed(hidden * 100 + n_heads * 10 + b + t + h + w + m_text + m_audio)
+        block = LongCatAvatarSingleStreamBlock(
+            hidden_size=hidden,
+            num_heads=n_heads,
+            mlp_ratio=mlp_ratio,
+            adaln_tembed_dim=adaln_dim,
+            enable_flashattn3=False,
+            enable_flashattn2=False,
+            enable_xformers=True,  # stubbed → torch SDPA
+            enable_bsa=False,
+            bsa_params=None,
+            cp_split_hw=[1, 1],
+            output_dim=output_dim,
+            audio_prenorm=False,  # checkpoint config
+            class_range=24,
+            class_interval=4,
+        ).eval()
+        with torch.no_grad():
+            for p in block.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+
+        x = torch.randn(b, t * h * w, hidden, dtype=torch.float32)
+        y = torch.randn(b, m_text, hidden, dtype=torch.float32)
+        t_emb = torch.randn(b, t, adaln_dim, dtype=torch.float32)
+        audio = torch.randn(b * t, m_audio, output_dim, dtype=torch.float32)
+        y_seqlen = [m_text] * b
+        with torch.no_grad():
+            out = block(
+                x, y, t_emb, y_seqlen,
+                latent_shape=(t, h, w),
+                num_cond_latents=0,  # text-to-video
+                return_kv=False,
+                kv_cache=None,
+                skip_crs_attn=False,
+                num_ref_latents=None,
+                audio_hidden_states=audio,
+                ref_img_index=None,
+                mask_frame_range=None,
+                token_ref_target_masks=None,
+                human_num=None,
+            )
+
+        tensors = _save_state_dict("block", block, {
+            "in_x": x,
+            "in_y": y,
+            "in_t": t_emb,
+            "in_audio": audio,
+            "out_y": out.float(),
+            "meta_hidden": _i64(hidden),
+            "meta_num_heads": _i64(n_heads),
+            "meta_mlp_ratio": _i64(mlp_ratio),
+            "meta_adaln_dim": _i64(adaln_dim),
+            "meta_output_dim": _i64(output_dim),
+            "meta_b_t_h_w": _i64(b, t, h, w),
+            "meta_m_text": _i64(m_text),
+            "meta_m_audio": _i64(m_audio),
+        })
+        _save(
+            f"avatar_dit_block/t2v_h{hidden}_nh{n_heads}_b{b}_t{t}_y{h}_x{w}",
+            tensors,
+        )
+
+
 def extract_avatar_audio_proj():
     from longcat_video.modules.avatar.blocks import AudioProjModel
 
@@ -1729,6 +1814,7 @@ LAYERS = {
     "avatar_attention": extract_avatar_attention,
     "avatar_audio_proj": extract_avatar_audio_proj,
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
+    "avatar_dit_block": extract_avatar_dit_block,
 }
 
 
