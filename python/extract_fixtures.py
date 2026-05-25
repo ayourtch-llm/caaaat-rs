@@ -876,6 +876,52 @@ def extract_pipeline_cfg() -> None:
     _save("pipeline/cfg_tiny", tensors)
 
 
+# ---------------------------------------------------------------------------
+# Conv3d — generic kernel/stride/padding (not just patchify)
+# ---------------------------------------------------------------------------
+
+
+def extract_conv3d() -> None:
+    import torch.nn as nn
+
+    print("[conv3d]")
+
+    # (in_c, out_c, kernel, stride, padding, bias, B, T, H, W)
+    cases = [
+        (4, 8, (3, 3, 3), (1, 1, 1), (1, 1, 1), True, 2, 6, 8, 8),
+        (8, 16, (3, 3, 3), (2, 2, 2), (1, 1, 1), True, 1, 4, 8, 8),
+        (3, 4, (3, 1, 1), (1, 1, 1), (1, 0, 0), True, 1, 5, 6, 6),  # temporal-only causal-shaped
+        (4, 4, (1, 3, 3), (1, 1, 1), (0, 1, 1), False, 2, 3, 5, 5),  # spatial-only, no bias
+        (4, 8, (3, 3, 3), (1, 2, 2), (1, 1, 1), True, 1, 4, 6, 6),   # asymmetric stride
+    ]
+    for in_c, out_c, ks, st, pad, bias, b, t, h, w in cases:
+        _set_seed(in_c * 1000 + out_c * 100 + ks[0] + ks[1] + ks[2] + b + t + h + w)
+        conv = nn.Conv3d(in_c, out_c, kernel_size=ks, stride=st, padding=pad, bias=bias).eval()
+        with torch.no_grad():
+            for p in conv.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(b, in_c, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = conv(x)
+        suffix = f"i{in_c}_o{out_c}_k{ks[0]}{ks[1]}{ks[2]}_s{st[0]}{st[1]}{st[2]}_p{pad[0]}{pad[1]}{pad[2]}_b{int(bias)}"
+        _save(
+            f"conv3d/{suffix}",
+            _save_state_dict(
+                "conv",
+                conv,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_in_out": _i64(in_c, out_c),
+                    "meta_kernel": _i64(*ks),
+                    "meta_stride": _i64(*st),
+                    "meta_padding": _i64(*pad),
+                    "meta_bias": _i64(int(bias)),
+                },
+            ),
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -885,6 +931,7 @@ LAYERS = {
     "dit": extract_dit,
     "pipeline_loop": extract_pipeline_loop,
     "pipeline_cfg": extract_pipeline_cfg,
+    "conv3d": extract_conv3d,
 }
 
 
