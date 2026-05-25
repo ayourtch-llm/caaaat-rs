@@ -29,6 +29,14 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Text-side: HuggingFace tokenizer (loads `tokenizer.json` directly, covers
+# the UMT5 SentencePiece variant the LongCat pipeline ships with) plus a
+# tiny HTML-entity unescape crate for `prompt_clean`'s `html.unescape` step.
+# Pin `tokenizers` without its onig/http extras — we only need
+# `Tokenizer::from_file` + `encode_batch`, no extra system deps.
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+html-escape = "0.2"
+
 # Optional — only pulled in when the `serve` feature is enabled.
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", optional = true }
@@ -36,3 +44,6 @@ tower-http = { version = "0.6", optional = true, features = ["trace"] }
 
 [dev-dependencies]
 approx = "0.5"
+# Pulled by `tokenizers`; surfaced explicitly so test code can construct
+# the WordLevel vocab map without touching tokenizers' private types.
+ahash = "0.8"
