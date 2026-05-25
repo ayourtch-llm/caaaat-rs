@@ -28,9 +28,7 @@ fn read_meta(t: &Tensor) -> Vec<usize> {
         .collect()
 }
 
-#[test]
-fn pipeline_t2v_loop_cfg_zero_tiny() {
-    let rel = "pipeline_t2v_loop/cfg_zero_tiny";
+fn check_t2v_loop(rel: &str) {
     let Some(fix) = load_fixture(rel) else {
         eprintln!("skipping {rel}: fixture missing — {HINT}");
         return;
@@ -81,7 +79,24 @@ fn pipeline_t2v_loop_cfg_zero_tiny() {
             &want,
             5e-3,
             5e-3,
-            &format!("pipeline_t2v_loop/cfg_zero_tiny/step{i}"),
+            &format!("{rel}/step{i}"),
         );
     }
+}
+
+#[test]
+fn pipeline_t2v_loop_cfg_zero_tiny() {
+    check_t2v_loop("pipeline_t2v_loop/cfg_zero_tiny");
+}
+
+/// B=2 guard for CFG-Zero: optimized_scale is a per-batch reduction and
+/// the st_star broadcast is batch-sensitive. The upstream Python
+/// `st_star.view(B, 1, 1, 1)` actually errors at runtime for B>1
+/// (broadcast misalignment against the 5D noise tensor); our Rust
+/// `reshape((B,1,1,1,1))` expresses the right intent. This test pins
+/// that intent against a Python fixture that uses the corrected 5D
+/// reshape.
+#[test]
+fn pipeline_t2v_loop_cfg_zero_b2() {
+    check_t2v_loop("pipeline_t2v_loop/cfg_zero_b2");
 }

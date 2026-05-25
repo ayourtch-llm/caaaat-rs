@@ -2155,7 +2155,15 @@ def extract_text_encoder_relbias():
 def extract_pipeline_t2v_loop():
     """End-to-end t2v inner loop with CFG-Zero + sign negation, matching
     the Python `generate_t2v` denoising body verbatim. Uses a tiny DiT
-    and our (already-ported) scheduler so the fixture stays cheap."""
+    and our (already-ported) scheduler so the fixture stays cheap.
+
+    Note: pipeline_longcat_video.py:587 reshapes `st_star.view(B, 1, 1, 1)`
+    (4D) and broadcasts against a 5D noise tensor. That works for B=1 by
+    luck but raises a broadcast error for B>1. We reshape to (B,1,1,1,1)
+    here to express the mathematical intent (per-batch scalar broadcast
+    over the C/T/H/W tail); the Rust port does the same. So the b=2
+    fixture is a guard against subtly-wrong CFG-Zero broadcasts on
+    multi-batch inputs."""
     _patch_attention_for_dense()
     from longcat_video.modules.longcat_video_dit import LongCatVideoTransformer3DModel
     from longcat_video.modules.scheduling_flow_match_euler_discrete import (
@@ -2170,63 +2178,70 @@ def extract_pipeline_t2v_loop():
         frequency_embedding_size=64, patch_size=(1, 2, 2),
         cp_split_hw=(1, 1), text_tokens_zero_pad=False,
     )
-    _set_seed(8888)
-    model = LongCatVideoTransformer3DModel(**cfg).eval()
-    with torch.no_grad():
-        for p in model.parameters():
-            p.copy_(torch.randn_like(p) * 0.02)
 
-    sch = FlowMatchEulerDiscreteScheduler(
-        num_train_timesteps=1000, shift=7.0, use_dynamic_shifting=False,
-        invert_sigmas=False, time_shift_type="linear",
-    )
-    n_steps = 3
-    sch.set_timesteps(n_steps)
+    def _run_case(b: int, tag: str, seed: int):
+        _set_seed(seed)
+        model = LongCatVideoTransformer3DModel(**cfg).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.copy_(torch.randn_like(p) * 0.02)
 
-    b, t_in, h_in, w_in, m = 1, 2, 8, 8, 6
-    latents = torch.randn(b, cfg["in_channels"], t_in, h_in, w_in, dtype=torch.float32)
-    enc_cond = torch.randn(b, 1, m, cfg["caption_channels"], dtype=torch.float32)
-    enc_uncond = torch.zeros_like(enc_cond)
-    prompt_embeds = torch.cat([enc_uncond, enc_cond], dim=0)  # (2B, 1, M, d)
-    guidance_scale = 4.0
+        sch = FlowMatchEulerDiscreteScheduler(
+            num_train_timesteps=1000, shift=7.0, use_dynamic_shifting=False,
+            invert_sigmas=False, time_shift_type="linear",
+        )
+        n_steps = 3
+        sch.set_timesteps(n_steps)
 
-    trajectory = [latents.clone()]
-    with torch.no_grad():
-        for t in sch.timesteps:
-            latent_input = torch.cat([latents] * 2, dim=0)
-            t_batch = t.unsqueeze(0).expand(latent_input.shape[0]).contiguous()
-            noise_pred = model(latent_input, t_batch, prompt_embeds)
+        t_in, h_in, w_in, m = 2, 8, 8, 6
+        latents = torch.randn(b, cfg["in_channels"], t_in, h_in, w_in, dtype=torch.float32)
+        enc_cond = torch.randn(b, 1, m, cfg["caption_channels"], dtype=torch.float32)
+        enc_uncond = torch.zeros_like(enc_cond)
+        prompt_embeds = torch.cat([enc_uncond, enc_cond], dim=0)  # (2B, 1, M, d)
+        guidance_scale = 4.0
 
-            noise_uncond, noise_cond = noise_pred.chunk(2)
-            # CFG-Zero scale
-            B = noise_cond.shape[0]
-            positive = noise_cond.reshape(B, -1)
-            negative = noise_uncond.reshape(B, -1)
-            dot = (positive * negative).sum(dim=1, keepdim=True)
-            sq = (negative ** 2).sum(dim=1, keepdim=True) + 1e-8
-            st_star = (dot / sq).view(B, 1, 1, 1, 1)
-            mixed = noise_uncond * st_star + guidance_scale * (noise_cond - noise_uncond * st_star)
-            neg = -mixed
-            latents = sch.step(neg, t, latents, return_dict=False)[0]
-            trajectory.append(latents.clone())
+        trajectory = [latents.clone()]
+        with torch.no_grad():
+            for t in sch.timesteps:
+                latent_input = torch.cat([latents] * 2, dim=0)
+                t_batch = t.unsqueeze(0).expand(latent_input.shape[0]).contiguous()
+                noise_pred = model(latent_input, t_batch, prompt_embeds)
 
-    traj = torch.stack(trajectory, dim=0)
-    tensors = _save_state_dict("model", model, {
-        "in_initial_latents": trajectory[0].clone(),
-        "in_prompt_embeds_cat": prompt_embeds.contiguous(),
-        "out_trajectory": traj.float(),
-        "meta_cfg": _i64(
-            cfg["in_channels"], cfg["out_channels"],
-            cfg["hidden_size"], cfg["depth"],
-            cfg["num_heads"], cfg["caption_channels"],
-            cfg["mlp_ratio"], cfg["adaln_tembed_dim"],
-            cfg["frequency_embedding_size"],
-            cfg["patch_size"][0], cfg["patch_size"][1], cfg["patch_size"][2],
-        ),
-        "meta_n_steps": _i64(n_steps),
-        "meta_guidance_scale_x100": _i64(int(guidance_scale * 100)),
-    })
-    _save("pipeline_t2v_loop/cfg_zero_tiny", tensors)
+                noise_uncond, noise_cond = noise_pred.chunk(2)
+                # CFG-Zero scale
+                B = noise_cond.shape[0]
+                positive = noise_cond.reshape(B, -1)
+                negative = noise_uncond.reshape(B, -1)
+                dot = (positive * negative).sum(dim=1, keepdim=True)
+                sq = (negative ** 2).sum(dim=1, keepdim=True) + 1e-8
+                st_star = (dot / sq).view(B, 1, 1, 1, 1)
+                mixed = noise_uncond * st_star + guidance_scale * (
+                    noise_cond - noise_uncond * st_star
+                )
+                neg = -mixed
+                latents = sch.step(neg, t, latents, return_dict=False)[0]
+                trajectory.append(latents.clone())
+
+        traj = torch.stack(trajectory, dim=0)
+        tensors = _save_state_dict("model", model, {
+            "in_initial_latents": trajectory[0].clone(),
+            "in_prompt_embeds_cat": prompt_embeds.contiguous(),
+            "out_trajectory": traj.float(),
+            "meta_cfg": _i64(
+                cfg["in_channels"], cfg["out_channels"],
+                cfg["hidden_size"], cfg["depth"],
+                cfg["num_heads"], cfg["caption_channels"],
+                cfg["mlp_ratio"], cfg["adaln_tembed_dim"],
+                cfg["frequency_embedding_size"],
+                cfg["patch_size"][0], cfg["patch_size"][1], cfg["patch_size"][2],
+            ),
+            "meta_n_steps": _i64(n_steps),
+            "meta_guidance_scale_x100": _i64(int(guidance_scale * 100)),
+        })
+        _save(f"pipeline_t2v_loop/{tag}", tensors)
+
+    _run_case(b=1, tag="cfg_zero_tiny", seed=8888)
+    _run_case(b=2, tag="cfg_zero_b2", seed=9001)
 
 
 def extract_pipeline_helpers():
