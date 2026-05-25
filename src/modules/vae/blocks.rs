@@ -358,13 +358,23 @@ impl WanResample {
                 // First "real" call: time_conv with no cache (zero-pad).
                 let take = t.min(CACHE_T);
                 let snapshot = x.narrow(2, t - take, take)?.contiguous()?;
+                // Python: when cache_x.shape[2] < 2 and slot == "Rep", a zero
+                // frame is prepended so the stored cache always has CACHE_T
+                // frames. We mirror that so the slot contents match upstream
+                // exactly (autoencoder_kl_wan.py:280-281).
+                let stored = if take < CACHE_T {
+                    let zero = snapshot.zeros_like()?;
+                    Tensor::cat(&[&zero, &snapshot], 2)?
+                } else {
+                    snapshot
+                };
                 let y = self
                     .time_conv
                     .as_ref()
                     .expect("upsample3d time_conv")
                     .forward(x)?;
                 let y = expand_interleave_time(&y, b, c, t, h, w)?;
-                cache.set(slot_idx, FeatSlot::Tensor(snapshot));
+                cache.set(slot_idx, FeatSlot::Tensor(stored));
                 Ok((y, Some(cache)))
             }
             FeatSlot::Tensor(prev_t) => {

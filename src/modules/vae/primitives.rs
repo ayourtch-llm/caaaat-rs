@@ -164,6 +164,18 @@ impl WanCausalConv3d {
         if t_left > 0 {
             if let Some(c) = cache_x {
                 let cache_t = c.dim(2)?;
+                if cache_t > t_left {
+                    // Python does `padding[4] -= cache_x.shape[2]`, which goes
+                    // negative when the cache is larger than the causal-left
+                    // budget — `F.pad` then trims the front frames. No upstream
+                    // path actually exercises that; treat it as a misconfigured
+                    // cache rather than silently dropping context.
+                    candle_core::bail!(
+                        "WanCausalConv3d: cache_t={} exceeds pad_t_left={} — \
+                         caller passed a cache larger than the causal budget",
+                        cache_t, t_left
+                    );
+                }
                 // Pad H/W on the cache too so it concats cleanly with the
                 // already-padded y. Python doesn't do this explicitly
                 // because the cache *was* the prior frame's input — i.e.
@@ -176,7 +188,7 @@ impl WanCausalConv3d {
                     c_padded = c_padded.pad_with_zeros(3, self.pad_h, self.pad_h)?;
                 }
                 y = Tensor::cat(&[&c_padded, &y], 2)?;
-                t_left = t_left.saturating_sub(cache_t);
+                t_left -= cache_t;
             }
             if t_left > 0 {
                 y = y.pad_with_zeros(2, t_left, 0)?;
