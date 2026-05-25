@@ -27,6 +27,6 @@ pub mod block;
 pub mod config;
 pub mod encoder;
 
-pub use audio_emb::{layer_bucket_and_interpolate, AUDIO_BUCKETS, ENC_FPS};
+pub use audio_emb::{layer_bucket_and_interpolate, window_audio_emb, AUDIO_BUCKETS, ENC_FPS};
 pub use config::WhisperEncoderConfig;
 pub use encoder::WhisperEncoder;

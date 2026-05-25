@@ -27,10 +27,9 @@ fn check(rel: &str) {
         return;
     };
     let video_length = read_scalar(&fix["meta_video_length"]);
-    let target_fps = read_scalar(&fix["meta_target_fps"]);
     let hiddens = collect_hiddens(&fix, 33);
 
-    let got = layer_bucket_and_interpolate(&hiddens, video_length, target_fps)
+    let got = layer_bucket_and_interpolate(&hiddens, video_length)
         .expect("layer_bucket_and_interpolate");
     // Interpolation + bucket-mean accumulates a couple of fp32 ulps on
     // larger tensors; 5e-5 is comfortably above the worst observed
@@ -49,11 +48,11 @@ fn collect_hiddens(fix: &HashMap<String, Tensor>, count: usize) -> Vec<Tensor> {
 }
 
 #[test]
-fn b1_te100_d16_v50_fps25() {
-    check("whisper_audio_emb/b1_te100_d16_v50_fps25");
+fn b1_te100_d16_v50() {
+    check("whisper_audio_emb/b1_te100_d16_v50");
 }
 
 #[test]
-fn b2_te80_d24_v40_fps25() {
-    check("whisper_audio_emb/b2_te80_d24_v40_fps25");
+fn b2_te80_d24_v40() {
+    check("whisper_audio_emb/b2_te80_d24_v40");
 }

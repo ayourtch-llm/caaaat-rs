@@ -122,13 +122,18 @@ fn linear_interp_time(
 ///
 /// * `hiddens` — output of `WhisperEncoder::forward_with_hiddens`.
 /// * `video_length` — target frame count `T_video`.
-/// * `target_fps` — video fps the avatar transformer consumes (25 by
-///   default; the Python supports 32 for the v1 wav2vec2 path but
-///   LongCat-Avatar-1.5 ships v3 + fps=25).
+///
+/// This function is the Whisper-v3 / `avatar-v1.5` path specifically:
+/// the upstream `get_audio_embedding_whisper` hard-codes the truncate
+/// to `video_length * 2` (= `video_length * (ENC_FPS/target_fps)` with
+/// ENC_FPS=50, fps=25). The wav2vec2 v1.0 path uses a different
+/// truncation rule and lives elsewhere (not this function).
+///
+/// Codex review #d1cea25: don't tie truncation to integer fps
+/// divisibility — upstream hard-codes `* 2`, not a runtime division.
 pub fn layer_bucket_and_interpolate(
     hiddens: &[Tensor],
     video_length: usize,
-    target_fps: usize,
 ) -> Result<Tensor> {
     if hiddens.len() != 33 {
         candle_core::bail!(
@@ -147,19 +152,10 @@ pub fn layer_bucket_and_interpolate(
         }
     }
 
-    // Truncate to video_length * (ENC_FPS/target_fps). For default
-    // 25 fps and ENC_FPS=50 this is the documented `video_length * 2`.
-    // We compute it from the explicit fps ratio so a future v1-path
-    // (target_fps=32 with ENC_FPS=50) also works without code changes.
-    if ENC_FPS % target_fps != 0 {
-        // Non-integer ratios are not what the avatar pipeline ever uses;
-        // bail early rather than guess.
-        candle_core::bail!(
-            "layer_bucket_and_interpolate: ENC_FPS ({ENC_FPS}) must be divisible by target_fps ({target_fps})"
-        );
-    }
-    let oversample = ENC_FPS / target_fps;
-    let truncate_to = (video_length * oversample).min(t_enc);
+    // Truncate to `video_length * 2`: the upstream
+    // `pipeline_longcat_video_avatar.py:603` hard-codes this for the
+    // Whisper-v3 path (encoder at 50 fps → video at 25 fps).
+    let truncate_to = (video_length * 2).min(t_enc);
 
     let mut feats: Vec<Tensor> = Vec::with_capacity(AUDIO_BUCKETS);
     for (lo, hi, do_mean) in BUCKETS_V3 {
@@ -197,4 +193,58 @@ pub fn layer_bucket_and_interpolate(
         );
     }
     Ok(stacked)
+}
+
+/// Centered audio-window gather, mirroring `run_demo_avatar_*.py:219`:
+///
+///   indices = arange(2*2+1) - 2 = [-2,-1,0,1,2]   (window=5)
+///   center_indices = arange(0, audio_stride*num_frames, audio_stride)
+///                    .unsqueeze(1) + indices.unsqueeze(0)
+///   center_indices = clamp(center_indices, 0, T_full-1)
+///   audio_emb = full_audio_emb[center_indices][None,...]
+///
+/// `full_audio_emb` is the `(T_full, 5, D)` output of
+/// `layer_bucket_and_interpolate` (already squeezed to drop its batch
+/// axis). Result: `(1, num_frames, 5, 5, D)` matching the avatar dit's
+/// `(B, T_audio, audio_window, audio_block, audio_channel)` input
+/// contract.
+///
+/// The 5 window members are temporally adjacent audio frames; the inner
+/// 5 are the Whisper-bucket axis from `layer_bucket_and_interpolate`.
+/// Codex review: "the 5 is a fixed layer-bucket stack, not a generic
+/// sequence axis" — we treat it as such by preserving its position
+/// throughout and asserting size 5.
+pub fn window_audio_emb(
+    full_audio_emb: &Tensor,
+    num_frames: usize,
+    audio_stride: usize,
+) -> Result<Tensor> {
+    let (t_full, n_buckets, d) = full_audio_emb.dims3()?;
+    if n_buckets != AUDIO_BUCKETS {
+        candle_core::bail!(
+            "window_audio_emb: expected bucket dim {AUDIO_BUCKETS}, got {n_buckets}"
+        );
+    }
+    if t_full == 0 {
+        candle_core::bail!("window_audio_emb: full_audio_emb is empty");
+    }
+
+    let window = AUDIO_BUCKETS; // 5 — same numeric value, different role
+    // Build the (num_frames * 5,) gather index flat (clamped to [0, T_full-1]).
+    let mut flat_idx = Vec::with_capacity(num_frames * window);
+    let max_idx = (t_full as i64) - 1;
+    for f in 0..num_frames {
+        let center = (f as i64) * (audio_stride as i64);
+        for k in 0..window {
+            let raw = center + (k as i64) - 2;
+            let clamped = raw.clamp(0, max_idx);
+            flat_idx.push(clamped as u32);
+        }
+    }
+    let idx = Tensor::from_vec(flat_idx, num_frames * window, full_audio_emb.device())?;
+    // Advanced index: (num_frames*5, 5, D), then reshape to (num_frames, 5, 5, D).
+    let gathered = full_audio_emb.index_select(&idx, 0)?;
+    let windowed = gathered.reshape((num_frames, window, n_buckets, d))?;
+    // Add leading batch dim → (1, num_frames, 5, 5, D).
+    windowed.unsqueeze(0)
 }

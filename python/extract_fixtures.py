@@ -2895,12 +2895,14 @@ def extract_whisper_audio_emb():
     import torch.nn.functional as F
 
     print("[whisper_audio_emb]")
-    # (B, T_enc, d, video_length, target_fps, seed)
+    # (B, T_enc, d, video_length, seed). The truncate-to-`video_length*2`
+    # rule is hard-coded in the upstream Whisper-v3 path; no `target_fps`
+    # knob (codex review).
     cases = [
-        (1, 100, 16, 50, 25, 800),
-        (2, 80, 24, 40, 25, 801),
+        (1, 100, 16, 50, 800),
+        (2, 80, 24, 40, 801),
     ]
-    for b, t_enc, d, video_length, target_fps, seed in cases:
+    for b, t_enc, d, video_length, seed in cases:
         _set_seed(seed)
         # 33 hiddens, each (B, T_enc, d).
         hiddens = [torch.randn(b, t_enc, d) for _ in range(33)]
@@ -2914,10 +2916,9 @@ def extract_whisper_audio_emb():
             feats.append(torch.stack(hiddens[24:32], dim=2).mean(dim=2))
             feats.append(hiddens[32])
 
-            enc_fps = 50
-            assert enc_fps % target_fps == 0
-            oversample = enc_fps // target_fps
-            truncate_to = min(video_length * oversample, t_enc)
+            # Upstream `pipeline_longcat_video_avatar.py:603` hard-codes
+            # `audio_prompts[:, :video_length * 2]` for the Whisper path.
+            truncate_to = min(video_length * 2, t_enc)
 
             resampled = []
             for f in feats:
@@ -2940,13 +2941,54 @@ def extract_whisper_audio_emb():
             "meta_t_enc": _i64(t_enc),
             "meta_d": _i64(d),
             "meta_video_length": _i64(video_length),
-            "meta_target_fps": _i64(target_fps),
         }
         for i, h in enumerate(hiddens):
             tensors[f"in_hidden_{i}"] = h.float().contiguous()
 
-        tag = f"b{b}_te{t_enc}_d{d}_v{video_length}_fps{target_fps}"
+        tag = f"b{b}_te{t_enc}_d{d}_v{video_length}"
         _save(f"whisper_audio_emb/{tag}", tensors)
+
+
+def extract_whisper_audio_window():
+    """Avatar audio-windowing fixture, mirroring run_demo_avatar_*.py:215-221.
+
+    Given `full_audio_emb` of shape `(T_full, 5, D)` (layer_bucket_and_
+    interpolate output, already squeezed), produces the `(1, num_frames,
+    5, 5, D)` tensor passed as `audio_embs` to the avatar DiT.
+    """
+    print("[whisper_audio_window]")
+    # (T_full, D, num_frames, audio_stride, seed)
+    cases = [
+        # 25 fps with stride=1: window cleanly inside T_full.
+        (60, 16, 25, 1, 900),
+        # Boundary case: num_frames * audio_stride > T_full, clamping kicks in.
+        (40, 24, 25, 2, 901),
+    ]
+    for t_full, d, num_frames, audio_stride, seed in cases:
+        _set_seed(seed)
+        full_audio_emb = torch.randn(t_full, 5, d)
+
+        # Mirror the demo script *exactly*.
+        indices = torch.arange(2 * 2 + 1) - 2
+        audio_start_idx = 0
+        audio_end_idx = audio_start_idx + audio_stride * num_frames
+        center_indices = (
+            torch.arange(audio_start_idx, audio_end_idx, audio_stride).unsqueeze(1)
+            + indices.unsqueeze(0)
+        )
+        center_indices = torch.clamp(center_indices, min=0, max=t_full - 1)
+        audio_emb = full_audio_emb[center_indices][None, ...]
+
+        tensors = {
+            "in_full_audio_emb": full_audio_emb.float().contiguous(),
+            "out_audio_emb": audio_emb.float().contiguous(),
+            "meta_t_full": _i64(t_full),
+            "meta_d": _i64(d),
+            "meta_num_frames": _i64(num_frames),
+            "meta_audio_stride": _i64(audio_stride),
+        }
+        tag = f"tf{t_full}_d{d}_nf{num_frames}_st{audio_stride}"
+        _save(f"whisper_audio_window/{tag}", tensors)
 
 
 LAYERS = {
@@ -2984,6 +3026,7 @@ LAYERS = {
     "vae_blend": extract_vae_blend,
     "whisper_encoder": extract_whisper_encoder,
     "whisper_audio_emb": extract_whisper_audio_emb,
+    "whisper_audio_window": extract_whisper_audio_window,
 }
 
 
