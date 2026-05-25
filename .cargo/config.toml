@@ -1,0 +1,7 @@
+# Grace (Neoverse V2) supports fullfp16 but it isn't on by default for
+# aarch64-unknown-linux-gnu. gemm-f16 (a transitive of candle) emits
+# `fadd v0.8h, ...` asm that requires the fp16 feature, so the link step
+# fails without target-cpu=native. This config keeps builds portable for
+# any developer (each host picks its own native CPU).
+[build]
+rustflags = ["-C", "target-cpu=native"]
