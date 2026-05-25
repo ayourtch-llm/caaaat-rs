@@ -26,7 +26,9 @@ pub mod audio_emb;
 pub mod block;
 pub mod config;
 pub mod encoder;
+pub mod feature_extractor;
 
 pub use audio_emb::{layer_bucket_and_interpolate, window_audio_emb, AUDIO_BUCKETS, ENC_FPS};
 pub use config::WhisperEncoderConfig;
 pub use encoder::WhisperEncoder;
+pub use feature_extractor::{mel_filter_bank_slaney, WhisperFeatureExtractor};

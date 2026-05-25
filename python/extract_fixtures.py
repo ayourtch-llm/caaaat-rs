@@ -2991,6 +2991,75 @@ def extract_whisper_audio_window():
         _save(f"whisper_audio_window/{tag}", tensors)
 
 
+def extract_whisper_mel():
+    """Whisper feature extractor parity fixture.
+
+    Two pieces:
+      1. mel_filter_bank: exercises the Slaney-style filterbank
+         constructor (no audio, just shapes/values vs HF).
+      2. end-to-end wav -> (1, 128, 3000) log-mel via HF's
+         WhisperFeatureExtractor — exercises the full STFT + log clamp +
+         normalize chain.
+    """
+    import numpy as np
+    from transformers import WhisperFeatureExtractor
+    from transformers.audio_utils import mel_filter_bank
+
+    print("[whisper_mel]")
+    # 1. Standalone mel filterbank (n_fft=400, n_mels=128, sr=16000).
+    fb = mel_filter_bank(
+        num_frequency_bins=201,
+        num_mel_filters=128,
+        min_frequency=0.0,
+        max_frequency=8000.0,
+        sampling_rate=16000,
+        norm="slaney",
+        mel_scale="slaney",
+    )
+    tensors = {
+        "out_mel_filters": torch.from_numpy(fb).float().contiguous(),
+        "meta_num_frequency_bins": _i64(201),
+        "meta_n_mels": _i64(128),
+        "meta_min_frequency": _i64(0),
+        "meta_max_frequency": _i64(8000),
+        "meta_sampling_rate": _i64(16000),
+    }
+    _save("whisper_mel/filter_bank_slaney_201_128_0_8000_16000", tensors)
+
+    # 2. End-to-end on a short waveform (1 second). The HF pipeline
+    #    pads to 30s internally so the output is still (1, 128, 3000).
+    fe = WhisperFeatureExtractor(
+        feature_size=128, n_fft=400, hop_length=160,
+        chunk_length=30, sampling_rate=16000,
+    )
+    rng = np.random.default_rng(7000)
+    wav = rng.standard_normal(16000).astype(np.float32)
+    feats = fe(wav, sampling_rate=16000, return_tensors="np").input_features
+    assert feats.shape == (1, 128, 3000)
+    tensors = {
+        "in_wav": torch.from_numpy(wav).float().contiguous(),
+        "out_features": torch.from_numpy(feats).float().contiguous(),
+        "meta_n_mels": _i64(128),
+        "meta_n_samples": _i64(16000),
+        "meta_n_frames": _i64(3000),
+    }
+    _save("whisper_mel/extract_wav1s_seed7000", tensors)
+
+    # 3. Same as (2) but a 5-second waveform — exercises a longer
+    #    span before the pad.
+    rng = np.random.default_rng(7001)
+    wav = rng.standard_normal(16000 * 5).astype(np.float32)
+    feats = fe(wav, sampling_rate=16000, return_tensors="np").input_features
+    tensors = {
+        "in_wav": torch.from_numpy(wav).float().contiguous(),
+        "out_features": torch.from_numpy(feats).float().contiguous(),
+        "meta_n_mels": _i64(128),
+        "meta_n_samples": _i64(16000 * 5),
+        "meta_n_frames": _i64(3000),
+    }
+    _save("whisper_mel/extract_wav5s_seed7001", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -3027,6 +3096,7 @@ LAYERS = {
     "whisper_encoder": extract_whisper_encoder,
     "whisper_audio_emb": extract_whisper_audio_emb,
     "whisper_audio_window": extract_whisper_audio_window,
+    "whisper_mel": extract_whisper_mel,
 }
 
 
