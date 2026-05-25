@@ -27,7 +27,10 @@ impl RotaryPositionalEmbedding3D {
     }
 
     /// Precompute the `(T*H*W, head_dim)` rotary frequency table for the
-    /// given grid. The returned tensor lives on `device` and is `f32`.
+    /// given grid. The returned tensor lives on `device` and is `f32`. The
+    /// table depends only on `(grid_size, head_dim, base, device)`, so a
+    /// caller running a long denoising loop should cache the result and
+    /// feed it into [`Self::forward_with_freqs`] rather than recomputing.
     pub fn precompute_freqs_cis(
         &self,
         grid_size: (usize, usize, usize),
@@ -67,49 +70,69 @@ impl RotaryPositionalEmbedding3D {
         let fw = repeat_interleave_last(&fw, 2)?; // (W, dim_w)
 
         // broadcast each to (T, H, W, dim_*) then concat along last dim.
-        let ft = ft
-            .unsqueeze(1)?
-            .unsqueeze(2)? // (T, 1, 1, dim_t)
-            .broadcast_as(&[t, h, w, dim_t])?
-            .contiguous()?;
-        let fh = fh
-            .unsqueeze(0)?
-            .unsqueeze(2)? // (1, H, 1, dim_h)
-            .broadcast_as(&[t, h, w, dim_h])?
-            .contiguous()?;
-        let fw = fw
-            .unsqueeze(0)?
-            .unsqueeze(0)? // (1, 1, W, dim_w)
-            .broadcast_as(&[t, h, w, dim_w])?
-            .contiguous()?;
+        // candle's cat copies, so the broadcasted views can be fed in directly.
+        let ft = ft.unsqueeze(1)?.unsqueeze(2)?.broadcast_as(&[t, h, w, dim_t])?;
+        let fh = fh.unsqueeze(0)?.unsqueeze(2)?.broadcast_as(&[t, h, w, dim_h])?;
+        let fw = fw.unsqueeze(0)?.unsqueeze(0)?.broadcast_as(&[t, h, w, dim_w])?;
 
         let freqs = Tensor::cat(&[&ft, &fh, &fw], D::Minus1)?; // (T, H, W, head_dim)
         freqs.reshape((t * h * w, head_dim))
     }
 
     /// Apply 3D RoPE to query and key tensors of shape `(B, head, seq, head_dim)`.
-    /// Returns rotated `(q, k)` matching the input dtype.
+    /// Returns rotated `(q, k)` each matching its own input dtype.
+    ///
+    /// Convenience wrapper that recomputes the frequency table on each call;
+    /// for hot paths (denoising loops), call [`Self::precompute_freqs_cis`]
+    /// once and reuse via [`Self::forward_with_freqs`].
     pub fn forward(
         &self,
         q: &Tensor,
         k: &Tensor,
         grid_size: (usize, usize, usize),
     ) -> Result<(Tensor, Tensor)> {
-        let device = q.device();
-        let orig_dtype = q.dtype();
+        let freqs = self.precompute_freqs_cis(grid_size, q.device())?;
+        self.forward_with_freqs(q, k, &freqs, grid_size)
+    }
+
+    /// Apply 3D RoPE using a precomputed frequency table from
+    /// [`Self::precompute_freqs_cis`]. Shapes:
+    ///   - `q`, `k`: `(B, n_head, T*H*W, head_dim)`
+    ///   - `freqs`: `(T*H*W, head_dim)`
+    /// Returned tensors each match their input dtype individually.
+    pub fn forward_with_freqs(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        freqs: &Tensor,
+        grid_size: (usize, usize, usize),
+    ) -> Result<(Tensor, Tensor)> {
+        let (t, h, w) = grid_size;
+        let expected_seq = t * h * w;
+        check_qk_shape(q, "q", expected_seq, self.head_dim)?;
+        check_qk_shape(k, "k", expected_seq, self.head_dim)?;
+        let freqs_dims = freqs.dims();
+        if freqs_dims != [expected_seq, self.head_dim] {
+            candle_core::bail!(
+                "freqs shape {:?} does not match expected (T*H*W, head_dim)=({}, {})",
+                freqs_dims,
+                expected_seq,
+                self.head_dim
+            );
+        }
+
+        let q_dtype = q.dtype();
+        let k_dtype = k.dtype();
         let q_ = q.to_dtype(DType::F32)?;
         let k_ = k.to_dtype(DType::F32)?;
 
-        let freqs = self.precompute_freqs_cis(grid_size, device)?; // (seq, head_dim)
         let cos = freqs.cos()?.unsqueeze(0)?.unsqueeze(0)?; // (1, 1, seq, head_dim)
         let sin = freqs.sin()?.unsqueeze(0)?.unsqueeze(0)?;
 
-        let q_rot =
-            (q_.broadcast_mul(&cos)? + rotate_half(&q_)?.broadcast_mul(&sin)?)?;
-        let k_rot =
-            (k_.broadcast_mul(&cos)? + rotate_half(&k_)?.broadcast_mul(&sin)?)?;
+        let q_rot = (q_.broadcast_mul(&cos)? + rotate_half(&q_)?.broadcast_mul(&sin)?)?;
+        let k_rot = (k_.broadcast_mul(&cos)? + rotate_half(&k_)?.broadcast_mul(&sin)?)?;
 
-        Ok((q_rot.to_dtype(orig_dtype)?, k_rot.to_dtype(orig_dtype)?))
+        Ok((q_rot.to_dtype(q_dtype)?, k_rot.to_dtype(k_dtype)?))
     }
 }
 
@@ -160,6 +183,10 @@ fn axis_freqs(dim: usize, base: f64, device: &Device) -> Result<Tensor> {
 /// `repeat_interleave` along the last dim by a factor of `r`. Each element
 /// is duplicated `r` times consecutively, matching einops
 /// `repeat(x, "... n -> ... (n r)", r=r)`.
+///
+/// `contiguous()` is required: the broadcast view has zero stride along the
+/// new `r` dim, and `reshape` to `(..., n*r)` needs each duplicated value
+/// to occupy its own memory slot.
 fn repeat_interleave_last(x: &Tensor, r: usize) -> Result<Tensor> {
     let dims = x.dims();
     let n = *dims
@@ -173,4 +200,27 @@ fn repeat_interleave_last(x: &Tensor, r: usize) -> Result<Tensor> {
         .broadcast_as(expanded_shape.as_slice())? // (..., n, r)
         .contiguous()?
         .reshape(out_shape.as_slice())
+}
+
+fn check_qk_shape(t: &Tensor, name: &str, expected_seq: usize, head_dim: usize) -> Result<()> {
+    let dims = t.dims();
+    if dims.len() != 4 {
+        candle_core::bail!(
+            "{name} must be rank-4 (B, head, seq, head_dim); got shape {:?}",
+            dims
+        );
+    }
+    if dims[2] != expected_seq {
+        candle_core::bail!(
+            "{name} seq dim {} does not match T*H*W={expected_seq}",
+            dims[2]
+        );
+    }
+    if dims[3] != head_dim {
+        candle_core::bail!(
+            "{name} head_dim dim {} does not match RoPE head_dim={head_dim}",
+            dims[3]
+        );
+    }
+    Ok(())
 }
