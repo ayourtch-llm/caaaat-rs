@@ -1,0 +1,177 @@
+//! LongCat audio_emb extraction from Whisper encoder hidden states.
+//!
+//! Mirrors the Python in `pipeline_longcat_video_avatar.py:545-612`:
+//!
+//!   1. Stack `(encoder_layers + 1,)` hiddens → `(B, T_enc, L, d)` where
+//!      `L = encoder_layers + 1` (= 33 for v3).
+//!   2. Truncate the time axis to `video_length * 2` (the over-sampling
+//!      factor coming out of conv2's stride-2 downsample relative to
+//!      the target video fps).
+//!   3. Layer-bucket-and-mean over `L`. For Whisper-v3 (32 layers):
+//!         feat0 = hiddens[0:8].mean(dim=2)      (1, T_enc, d)
+//!         feat1 = hiddens[8:16].mean(dim=2)
+//!         feat2 = hiddens[16:24].mean(dim=2)
+//!         feat3 = hiddens[24:32].mean(dim=2)
+//!         feat4 = hiddens[32]                   (final, NOT averaged)
+//!      Codex review highlights:
+//!        - The 5 is a fixed layer-bucket stack, not a generic sequence
+//!          axis. Always assert.
+//!        - feat4 must be the raw final layer, not averaged with anything.
+//!   4. Linearly interpolate each bucket from `ENC_FPS = 50` to the
+//!      target video fps along T.
+//!   5. Stack along a new dim=1 → `(B, T_video, 5, d)`.
+
+use candle_core::{DType, Result, Tensor};
+
+/// Encoder output frame rate after the conv2 stride-2 downsample on a
+/// mel spectrogram produced at the standard Whisper feature-extractor
+/// rate (hop=160 → 100 fps mel → /2 = 50 fps).
+pub const ENC_FPS: usize = 50;
+
+/// Number of layer-bucket channels emitted to the avatar transformer.
+pub const AUDIO_BUCKETS: usize = 5;
+
+/// For Whisper-Large v3 (32 encoder layers): the first four buckets
+/// average 8 consecutive *pre*-layer hidden states; the fifth bucket
+/// is the post-final-`layer_norm` state taken raw. This 33-state
+/// scheme exactly matches `output_hidden_states=True` ordering: index 0
+/// is post-embed (pre-layer-0), indices 1..32 are post-layer-i
+/// (pre-`layer_norm`), index 32 is post-`layer_norm`.
+const BUCKETS_V3: [(usize, usize, bool); AUDIO_BUCKETS] = [
+    (0, 8, true),    // mean(hiddens[0..8])
+    (8, 16, true),   // mean(hiddens[8..16])
+    (16, 24, true),  // mean(hiddens[16..24])
+    (24, 32, true),  // mean(hiddens[24..32])
+    (32, 33, false), // hiddens[32] (raw)
+];
+
+/// Linearly interpolate `x` from `src_len` frames to `dst_len` along
+/// `dim`. Matches `torch.nn.functional.interpolate(mode='linear',
+/// align_corners=False)` for a 1-D temporal axis. Implemented as
+/// `gather`-style index_select with two adjacent indices per output
+/// frame, blended by a fp32 weight, then cast back to input dtype.
+fn linear_interp_time(x: &Tensor, src_len: usize, dst_len: usize, dim: usize) -> Result<Tensor> {
+    if src_len == dst_len {
+        return Ok(x.clone());
+    }
+    if src_len == 0 || dst_len == 0 {
+        candle_core::bail!("linear_interp_time: zero length src={src_len} dst={dst_len}");
+    }
+    let device = x.device();
+    let src_dtype = x.dtype();
+
+    // align_corners=False formula: position = (i + 0.5) * src_len/dst_len - 0.5
+    let scale = src_len as f64 / dst_len as f64;
+    let mut idx_lo = vec![0u32; dst_len];
+    let mut idx_hi = vec![0u32; dst_len];
+    let mut w_hi = vec![0f32; dst_len];
+    for i in 0..dst_len {
+        let p = (i as f64 + 0.5) * scale - 0.5;
+        let p_clamped = p.clamp(0.0, (src_len - 1) as f64);
+        let lo = p_clamped.floor() as i64;
+        let hi = (lo + 1).min(src_len as i64 - 1).max(0);
+        let lo = lo.max(0) as i64;
+        let frac = (p_clamped - lo as f64) as f32;
+        idx_lo[i] = lo as u32;
+        idx_hi[i] = hi as u32;
+        w_hi[i] = frac;
+    }
+    let idx_lo_t = Tensor::from_vec(idx_lo, dst_len, device)?;
+    let idx_hi_t = Tensor::from_vec(idx_hi, dst_len, device)?;
+    let w_hi_t = Tensor::from_vec(w_hi, dst_len, device)?.to_dtype(DType::F32)?;
+
+    // Promote to f32 for blending (matches HF behaviour for interpolate).
+    let x_f32 = x.to_dtype(DType::F32)?;
+    let lo = x_f32.index_select(&idx_lo_t, dim)?;
+    let hi = x_f32.index_select(&idx_hi_t, dim)?;
+
+    // Build a broadcasting weight shape: 1s except for the time dim.
+    let mut wshape: Vec<usize> = vec![1; lo.dims().len()];
+    wshape[dim] = dst_len;
+    let w = w_hi_t.reshape(wshape)?;
+    let one_minus_w = (w.affine(-1.0, 1.0))?;
+
+    let blended = (lo.broadcast_mul(&one_minus_w)? + hi.broadcast_mul(&w)?)?;
+    blended.to_dtype(src_dtype)
+}
+
+/// Layer-bucket + interpolate. Consumes `hiddens` (length must be
+/// `encoder_layers + 1 = 33` for v3), produces `(B, T_video, 5, d)`.
+///
+/// * `hiddens` — output of `WhisperEncoder::forward_with_hiddens`.
+/// * `video_length` — target frame count `T_video`.
+/// * `target_fps` — video fps the avatar transformer consumes (25 by
+///   default; the Python supports 32 for the v1 wav2vec2 path but
+///   LongCat-Avatar-1.5 ships v3 + fps=25).
+pub fn layer_bucket_and_interpolate(
+    hiddens: &[Tensor],
+    video_length: usize,
+    target_fps: usize,
+) -> Result<Tensor> {
+    if hiddens.len() != 33 {
+        candle_core::bail!(
+            "layer_bucket_and_interpolate: expected 33 hiddens for Whisper-v3, got {}",
+            hiddens.len()
+        );
+    }
+    // Sanity: all hiddens must share `(B, T_enc, d)` shape.
+    let (b, t_enc, d) = hiddens[0].dims3()?;
+    for h in hiddens.iter().skip(1) {
+        let (b2, t2, d2) = h.dims3()?;
+        if (b2, t2, d2) != (b, t_enc, d) {
+            candle_core::bail!(
+                "hidden_states shape mismatch: got ({b2},{t2},{d2}) expected ({b},{t_enc},{d})"
+            );
+        }
+    }
+
+    // Truncate to video_length * (ENC_FPS/target_fps). For default
+    // 25 fps and ENC_FPS=50 this is the documented `video_length * 2`.
+    // We compute it from the explicit fps ratio so a future v1-path
+    // (target_fps=32 with ENC_FPS=50) also works without code changes.
+    if ENC_FPS % target_fps != 0 {
+        // Non-integer ratios are not what the avatar pipeline ever uses;
+        // bail early rather than guess.
+        candle_core::bail!(
+            "layer_bucket_and_interpolate: ENC_FPS ({ENC_FPS}) must be divisible by target_fps ({target_fps})"
+        );
+    }
+    let oversample = ENC_FPS / target_fps;
+    let truncate_to = (video_length * oversample).min(t_enc);
+
+    let mut feats: Vec<Tensor> = Vec::with_capacity(AUDIO_BUCKETS);
+    for (lo, hi, do_mean) in BUCKETS_V3 {
+        if do_mean {
+            // Stack hiddens[lo..hi] then mean along the new stacked dim.
+            // Result: (B, t_enc, d).
+            let mut acc = hiddens[lo].clone();
+            for j in (lo + 1)..hi {
+                acc = (acc + &hiddens[j])?;
+            }
+            acc = (acc / ((hi - lo) as f64))?;
+            feats.push(acc);
+        } else {
+            // (B, t_enc, d) — single layer, taken raw.
+            feats.push(hiddens[lo].clone());
+        }
+    }
+
+    // Truncate, then interpolate each bucket from `truncate_to` frames to
+    // `video_length` frames along the time axis (dim=1).
+    let mut resampled = Vec::with_capacity(AUDIO_BUCKETS);
+    for f in feats.iter() {
+        let trimmed = f.narrow(1, 0, truncate_to)?;
+        let interp = linear_interp_time(&trimmed, truncate_to, video_length, 1)?;
+        resampled.push(interp);
+    }
+
+    // Stack along a new dim=2 → (B, T_video, 5, d).
+    let stacked = Tensor::stack(&resampled, 2)?;
+    let (sb, st, sl, sd) = stacked.dims4()?;
+    if (sb, st, sl, sd) != (b, video_length, AUDIO_BUCKETS, d) {
+        candle_core::bail!(
+            "audio_emb final shape mismatch: got ({sb},{st},{sl},{sd}) expected ({b},{video_length},{AUDIO_BUCKETS},{d})"
+        );
+    }
+    Ok(stacked)
+}

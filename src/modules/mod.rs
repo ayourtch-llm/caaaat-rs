@@ -10,3 +10,4 @@ pub mod rope_3d;
 pub mod scheduler;
 pub mod text_encoder;
 pub mod vae;
+pub mod whisper;

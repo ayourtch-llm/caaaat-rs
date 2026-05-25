@@ -2767,6 +2767,186 @@ def extract_text_encoder_self_attention():
         _save(f"text_encoder_self_attention/{tag}", tensors)
 
 
+def extract_whisper_encoder():
+    """HF WhisperEncoder forward with `output_hidden_states=True`.
+
+    Whisper-Large v3 ships with 32 encoder layers / d_model=1280 /
+    n_mels=128. We extract a *tiny* version (4 layers, d=64, n_mels=16)
+    so the fixture stays cheap, then validate the architecture matches
+    by porting weights through Rust's `WhisperEncoder` and checking
+    per-layer parity against the HF reference.
+
+    Whisper-large parity is verified later via the full-checkpoint
+    smoke test (no fixture; load real weights and round-trip the
+    layer_norm output through Python and Rust). The tiny fixture's job
+    is to lock down the *architecture* — conv stem, learned-positional
+    add, pre-norm attention block, gelu_erf FFN.
+    """
+    from transformers import WhisperConfig
+    from transformers.models.whisper.modeling_whisper import WhisperEncoder
+
+    print("[whisper_encoder]")
+    # (B, n_mels, T_mel, d_model, encoder_layers, encoder_attention_heads,
+    #  encoder_ffn_dim, max_source_positions, seed)
+    cases = [
+        # Tiny smoke: 4 layers, d=64, n_mels=16, T_mel=48 (→ T_enc=24 after stride-2).
+        # HF asserts T_mel == 2 * max_source_positions, so the two are paired.
+        (1, 16, 48, 64, 4, 4, 128, 24, 700),
+        # Slightly larger: B=2, d=96, 6 layers — exercises batching.
+        (2, 16, 64, 96, 6, 4, 192, 32, 701),
+    ]
+    for b, n_mels, t_mel, d_model, e_layers, e_heads, e_ffn, max_pos, seed in cases:
+        _set_seed(seed)
+        # `vocab_size` and pad/bos/eos must be set to avoid HF's stub-config
+        # assertions; the encoder doesn't actually use them, but the parent
+        # WhisperConfig is shared with the decoder.
+        cfg = WhisperConfig(
+            d_model=d_model,
+            encoder_layers=e_layers,
+            encoder_attention_heads=e_heads,
+            decoder_layers=1,
+            decoder_attention_heads=e_heads,
+            encoder_ffn_dim=e_ffn,
+            decoder_ffn_dim=e_ffn,
+            num_mel_bins=n_mels,
+            max_source_positions=max_pos,
+            max_target_positions=16,
+            vocab_size=128,
+            pad_token_id=0,
+            bos_token_id=0,
+            eos_token_id=0,
+            decoder_start_token_id=1,
+            activation_function="gelu",
+        )
+        model = WhisperEncoder(cfg)
+        model.eval()
+        # Randomize the conv biases and layer-norm weights so they aren't all
+        # near zero/one (catches affine-multiplication bugs).
+        with torch.no_grad():
+            model.conv1.bias.copy_(torch.randn_like(model.conv1.bias) * 0.1)
+            model.conv2.bias.copy_(torch.randn_like(model.conv2.bias) * 0.1)
+            for layer in model.layers:
+                layer.self_attn_layer_norm.weight.copy_(
+                    torch.randn_like(layer.self_attn_layer_norm.weight) * 0.3 + 1.0
+                )
+                layer.self_attn_layer_norm.bias.copy_(
+                    torch.randn_like(layer.self_attn_layer_norm.bias) * 0.1
+                )
+                layer.final_layer_norm.weight.copy_(
+                    torch.randn_like(layer.final_layer_norm.weight) * 0.3 + 1.0
+                )
+                layer.final_layer_norm.bias.copy_(
+                    torch.randn_like(layer.final_layer_norm.bias) * 0.1
+                )
+            model.layer_norm.weight.copy_(
+                torch.randn_like(model.layer_norm.weight) * 0.3 + 1.0
+            )
+            model.layer_norm.bias.copy_(torch.randn_like(model.layer_norm.bias) * 0.1)
+
+        input_features = torch.randn(b, n_mels, t_mel)
+
+        with torch.no_grad():
+            out = model(
+                input_features,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+        last_hidden = out.last_hidden_state
+        hiddens = out.hidden_states  # tuple of length e_layers + 1
+
+        assert len(hiddens) == e_layers + 1, (
+            f"expected {e_layers + 1} hiddens, got {len(hiddens)}"
+        )
+
+        tensors = {
+            "in_input_features": input_features.float().contiguous(),
+            # `.clone()` so the safetensors writer doesn't reject this as
+            # sharing storage with hiddens[e_layers] (HF returns the same
+            # tensor twice when output_hidden_states is set).
+            "out_last_hidden": last_hidden.detach().float().clone().contiguous(),
+            "meta_b": _i64(b),
+            "meta_n_mels": _i64(n_mels),
+            "meta_t_mel": _i64(t_mel),
+            "meta_d_model": _i64(d_model),
+            "meta_encoder_layers": _i64(e_layers),
+            "meta_encoder_attention_heads": _i64(e_heads),
+            "meta_encoder_ffn_dim": _i64(e_ffn),
+            "meta_max_source_positions": _i64(max_pos),
+        }
+        for i, h in enumerate(hiddens):
+            tensors[f"out_hidden_{i}"] = h.detach().float().clone().contiguous()
+        for k, p in model.state_dict().items():
+            tensors[f"weight.{k}"] = p.detach().float().contiguous()
+
+        tag = f"b{b}_m{n_mels}_t{t_mel}_d{d_model}_l{e_layers}_h{e_heads}"
+        _save(f"whisper_encoder/{tag}", tensors)
+
+
+def extract_whisper_audio_emb():
+    """Layer-bucket + interpolate fixture.
+
+    Fakes a 33-state hidden stack (matches Whisper-v3's 32 layers + final
+    layer_norm), applies the exact pipeline_longcat_video_avatar.py
+    extraction (bucket means of [0:8], [8:16], [16:24], [24:32], plus the
+    raw [32]), and linear-interpolates from ENC_FPS=50 to fps=25, then
+    stacks to (B, T_video, 5, d). The 33 stack lets Rust verify the
+    bucketing without depending on Whisper itself.
+    """
+    import torch.nn.functional as F
+
+    print("[whisper_audio_emb]")
+    # (B, T_enc, d, video_length, target_fps, seed)
+    cases = [
+        (1, 100, 16, 50, 25, 800),
+        (2, 80, 24, 40, 25, 801),
+    ]
+    for b, t_enc, d, video_length, target_fps, seed in cases:
+        _set_seed(seed)
+        # 33 hiddens, each (B, T_enc, d).
+        hiddens = [torch.randn(b, t_enc, d) for _ in range(33)]
+
+        # Layer-bucket: means of [0:8],[8:16],[16:24],[24:32], raw[32].
+        with torch.no_grad():
+            feats = []
+            feats.append(torch.stack(hiddens[0:8], dim=2).mean(dim=2))   # (B, T_enc, d)
+            feats.append(torch.stack(hiddens[8:16], dim=2).mean(dim=2))
+            feats.append(torch.stack(hiddens[16:24], dim=2).mean(dim=2))
+            feats.append(torch.stack(hiddens[24:32], dim=2).mean(dim=2))
+            feats.append(hiddens[32])
+
+            enc_fps = 50
+            assert enc_fps % target_fps == 0
+            oversample = enc_fps // target_fps
+            truncate_to = min(video_length * oversample, t_enc)
+
+            resampled = []
+            for f in feats:
+                trimmed = f[:, :truncate_to, :]  # (B, t_keep, d)
+                # F.interpolate wants (B, C, L) with mode='linear', so reshape
+                # to put d as channel and t as length.
+                bc = trimmed.permute(0, 2, 1).contiguous()  # (B, d, t_keep)
+                interp = F.interpolate(
+                    bc, size=video_length, mode="linear", align_corners=False
+                )
+                interp = interp.permute(0, 2, 1).contiguous()  # (B, T_video, d)
+                resampled.append(interp)
+            audio_emb = torch.stack(resampled, dim=2)  # (B, T_video, 5, d)
+
+        tensors = {
+            "out_audio_emb": audio_emb.float().contiguous(),
+            "meta_b": _i64(b),
+            "meta_t_enc": _i64(t_enc),
+            "meta_d": _i64(d),
+            "meta_video_length": _i64(video_length),
+            "meta_target_fps": _i64(target_fps),
+        }
+        for i, h in enumerate(hiddens):
+            tensors[f"in_hidden_{i}"] = h.float().contiguous()
+
+        tag = f"b{b}_te{t_enc}_d{d}_v{video_length}_fps{target_fps}"
+        _save(f"whisper_audio_emb/{tag}", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -2800,6 +2980,8 @@ LAYERS = {
     "pipeline_t2v_loop": extract_pipeline_t2v_loop,
     "tokenizer": extract_tokenizer,
     "vae_blend": extract_vae_blend,
+    "whisper_encoder": extract_whisper_encoder,
+    "whisper_audio_emb": extract_whisper_audio_emb,
 }
 
 
