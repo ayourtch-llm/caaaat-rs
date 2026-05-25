@@ -83,6 +83,95 @@ pub fn prepare_t2v_latents(
     Tensor::randn(0.0_f32, 1.0_f32, shape, device)
 }
 
+/// Production t2v inner loop: matches the Python pipeline's
+/// `generate_t2v` denoising body exactly. Per step it:
+///
+/// 1. Concatenates latents along the batch dim → `(2B, C, T, H, W)`.
+/// 2. Runs the DiT *once* with the doubled batch and the pre-concatenated
+///    `prompt_embeds = cat([neg_embed, pos_embed])` (shape `(2B, 1, M, d)`).
+/// 3. Chunks the output back into uncond / cond predictions.
+/// 4. Computes the CFG-Zero `st_star = optimized_scale(cond, uncond)`,
+///    reshapes to `(B,1,1,1,1)` for broadcast.
+/// 5. Mixes:
+///        noise_pred = uncond * st_star
+///                     + guidance_scale * (cond - uncond * st_star)
+/// 6. Negates `noise_pred = -noise_pred` to match the scheduler's
+///    sample-update sign convention.
+/// 7. Steps the scheduler.
+///
+/// Returns the trajectory `Vec<Tensor>` (length `num_steps + 1`).
+///
+/// `prompt_embeds_cat` is `cat([negative_prompt_embed, prompt_embed])`
+/// along dim 0, so its batch is `2B`.
+pub fn denoise_t2v(
+    model: &LongCatVideoTransformer3D,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    initial_latents: &Tensor,
+    prompt_embeds_cat: &Tensor,
+    guidance_scale: f64,
+) -> Result<Vec<Tensor>> {
+    let span = info_span!(
+        "denoise_t2v",
+        num_steps = scheduler.timesteps.dim(0)?,
+        guidance_scale
+    );
+    let _enter = span.enter();
+
+    let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
+    let mut latents = initial_latents.clone();
+    let mut trajectory = Vec::with_capacity(timesteps_host.len() + 1);
+    trajectory.push(latents.clone());
+
+    let b = latents.dim(0)?;
+    if prompt_embeds_cat.dim(0)? != 2 * b {
+        candle_core::bail!(
+            "denoise_t2v: prompt_embeds_cat must have batch 2*B={} but got {}",
+            2 * b,
+            prompt_embeds_cat.dim(0)?
+        );
+    }
+
+    for (i, &t) in timesteps_host.iter().enumerate() {
+        debug!(step = i, t = t, "denoise_t2v step");
+
+        // 1. Double the latent batch.
+        let latent_input = Tensor::cat(&[&latents, &latents], 0)?;
+        // 2. Per-element timestep, broadcast over 2B.
+        let t_batch = Tensor::from_vec(vec![t; 2 * b], (2 * b,), latents.device())?;
+
+        // 3. Single DiT forward with the doubled batch.
+        let noise_pred = model.forward(
+            &latent_input,
+            &t_batch,
+            prompt_embeds_cat,
+            None,  // no encoder_attention_mask
+            false, // no text_tokens_zero_pad
+        )?;
+
+        // 4. Chunk(2) along dim 0 -> (uncond, cond).
+        let noise_uncond = noise_pred.narrow(0, 0, b)?;
+        let noise_cond = noise_pred.narrow(0, b, b)?;
+
+        // 5. CFG-Zero scale (per-batch scalar reshaped for broadcast).
+        let st_star = optimized_scale(&noise_cond, &noise_uncond)?;
+        let st_b = st_star.reshape((b, 1, 1, 1, 1))?;
+
+        // 6. Mix: uncond * st + scale * (cond - uncond * st).
+        let uncond_scaled = noise_uncond
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&st_b)?;
+        let diff = noise_cond.to_dtype(DType::F32)?.sub(&uncond_scaled)?;
+        let mixed = uncond_scaled.add(&(diff * guidance_scale)?)?;
+
+        // 7. Negate for scheduler-sign convention.
+        let neg_noise = mixed.neg()?;
+
+        latents = scheduler.step(&neg_noise, t, &latents)?;
+        trajectory.push(latents.clone());
+    }
+    Ok(trajectory)
+}
+
 /// `optimized_scale` from the CFG-Zero paper (used by the production
 /// t2v inner loop in `pipeline_longcat_video.py`):
 ///
