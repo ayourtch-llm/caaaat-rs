@@ -2292,6 +2292,90 @@ def extract_pipeline_helpers():
         )
 
 
+def extract_tokenizer():
+    """UMT5 tokenizer parity. Loads the real LongCat tokenizer.json (the
+    same file the Rust `Umt5Tokenizer` will load) via the Python
+    `tokenizers` library directly — same crate, same algorithm — so the
+    fixture is true apples-to-apples with our Rust wrapper.
+
+    Saves (input_ids, attention_mask) tensors per (prompts × max_len)
+    combination. Prompt strings live in a sibling .txt file (one per
+    line, in batch order); safetensors can only hold tensors.
+
+    Source: tmp/longcat_tokenizer/tokenizer.json
+      curl -L -o tmp/longcat_tokenizer/tokenizer.json \\
+        https://huggingface.co/meituan-longcat/LongCat-Video/resolve/main/tokenizer/tokenizer.json
+    """
+    from tokenizers import Tokenizer
+
+    print("[tokenizer]")
+
+    tok_path = PROJECT_ROOT / "tmp" / "longcat_tokenizer" / "tokenizer.json"
+    if not tok_path.is_file():
+        print(f"  skipping: {tok_path.relative_to(PROJECT_ROOT)} not present")
+        return
+
+    # Mirror prompt_clean before tokenizing — the Rust path does the same.
+    import html
+    import re
+    def _clean(s: str) -> str:
+        s = html.unescape(html.unescape(s))
+        s = s.strip()
+        s = re.sub(r"\s+", " ", s)
+        return s.strip()
+
+    prompts = [
+        "A cat sitting on a windowsill.",
+        "The quick brown fox jumps over the lazy dog.",
+        "  Excess   whitespace\tand\nnewlines  ",
+        "HTML entities like &amp; and &#39; should unescape.",
+        # Long, will exercise truncation at smaller max_len.
+        " ".join(["a"] * 200),
+    ]
+
+    out_dir = FIXTURES / "tokenizer"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # JSON list — round-trips strings containing newlines/tabs unambiguously,
+    # which "\n".join cannot.
+    import json
+    (out_dir / "prompts.json").write_text(
+        json.dumps(prompts, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    for max_len in [16, 64, 512]:
+        tok = Tokenizer.from_file(str(tok_path))
+        from tokenizers import processors  # noqa: F401 (load side-effect)
+        tok.enable_truncation(max_length=max_len)
+        tok.enable_padding(
+            length=max_len,
+            pad_id=tok.padding["pad_id"] if tok.padding else 0,
+            pad_token=tok.padding["pad_token"] if tok.padding else "<pad>",
+            direction="right",
+        )
+        cleaned = [_clean(p) for p in prompts]
+        encodings = tok.encode_batch(cleaned, add_special_tokens=True)
+        batch = len(encodings)
+        # Sanity: every row is exactly max_len after pad+truncate.
+        for enc in encodings:
+            assert len(enc.ids) == max_len, (len(enc.ids), max_len)
+            assert len(enc.attention_mask) == max_len
+
+        input_ids = torch.tensor([enc.ids for enc in encodings], dtype=torch.int64)
+        attention_mask = torch.tensor(
+            [enc.attention_mask for enc in encodings], dtype=torch.int64
+        )
+        _save(
+            f"tokenizer/L{max_len}",
+            {
+                "out_input_ids": input_ids.contiguous(),
+                "out_attention_mask": attention_mask.contiguous(),
+                "meta_batch": _i64(batch),
+                "meta_max_len": _i64(max_len),
+            },
+        )
+
+
 def extract_text_encoder_stack():
     """End-to-end UMT5 encoder: embed_tokens + N blocks + final_layer_norm.
 
@@ -2664,6 +2748,7 @@ LAYERS = {
     "text_encoder_stack": extract_text_encoder_stack,
     "pipeline_helpers": extract_pipeline_helpers,
     "pipeline_t2v_loop": extract_pipeline_t2v_loop,
+    "tokenizer": extract_tokenizer,
 }
 
 
