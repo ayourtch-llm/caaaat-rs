@@ -1511,6 +1511,126 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_dit_full():
+    """Full top-level forward, including the audio_embs preprocessing
+    pipeline. Compared to extract_avatar_dit (which bypasses preprocessing),
+    this pins the rearrange dance: first_frame slice, latter (n_t × vae_scale)
+    reshape, middle_index slicing, concat, audio_proj, tail trim, (b t)-fold."""
+    _patch_attention_for_dense()
+    from longcat_video.modules.avatar.longcat_video_dit_avatar import (
+        LongCatVideoAvatarTransformer3DModel,
+    )
+
+    print("[avatar_dit_full]")
+    # Shrink config: hidden=32, depth=2, vae_scale=4, audio_window=5, N_t=2.
+    # Then T_audio = 1 + (N_t-1)*vae_scale = 1 + 1*4 = 5 frames at fine grid.
+    # audio_proj output has 1 + audio_n_t = 1 + 1 = 2 frames; tail trim leaves
+    # all 2 (== N_t=2). After (b t)-fold: (B*2, context_tokens, output_dim).
+    hidden = 32
+    depth = 2
+    n_heads = 2
+    mlp_ratio = 4
+    adaln_dim = 16
+    caption_ch = 16
+    output_dim = 24
+    audio_channel = 8
+    intermediate_dim = 8
+    audio_block = 5
+    context_tokens = 6
+    vae_scale = 4
+    audio_window = 5
+    b, t, h, w, m_text = 1, 2, 4, 4, 5
+
+    _set_seed(hidden * 100 + depth * 10 + n_heads + b + t)
+    model = LongCatVideoAvatarTransformer3DModel(
+        in_channels=16,
+        out_channels=16,
+        hidden_size=hidden,
+        depth=depth,
+        num_heads=n_heads,
+        caption_channels=caption_ch,
+        mlp_ratio=mlp_ratio,
+        adaln_tembed_dim=adaln_dim,
+        frequency_embedding_size=128,
+        patch_size=(1, 2, 2),
+        enable_flashattn3=False,
+        enable_flashattn2=False,
+        enable_xformers=True,
+        enable_bsa=False,
+        bsa_params=None,
+        cp_split_hw=[1, 1],
+        text_tokens_zero_pad=False,
+        audio_window=audio_window,
+        audio_block=audio_block,
+        audio_channel=audio_channel,
+        intermediate_dim=intermediate_dim,
+        output_dim=output_dim,
+        context_tokens=context_tokens,
+        vae_scale=vae_scale,
+        audio_prenorm=False,
+        class_range=24,
+        class_interval=4,
+    ).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn_like(p) * 0.02)
+
+    # Audio: 1 + (N_t-1)*vae_scale = 5 frames at fine temporal grid.
+    t_audio = 1 + (t - 1) * vae_scale
+    x = torch.randn(b, 16, t, h, w, dtype=torch.float32)
+    timestep = torch.randn(b, dtype=torch.float32) * 100.0
+    enc = torch.randn(b, 1, m_text, caption_ch, dtype=torch.float32)
+    audio_embs = torch.randn(
+        b, t_audio, audio_window, audio_block, audio_channel,
+        dtype=torch.float32,
+    )
+
+    # Drive the real forward (text-to-video, no kv_cache, no multitalk).
+    with torch.no_grad():
+        out = model(
+            x, timestep, enc,
+            encoder_attention_mask=None,
+            num_cond_latents=0,
+            return_kv=False,
+            kv_cache_dict={},
+            skip_crs_attn=False,
+            offload_kv_cache=False,
+            audio_embs=audio_embs,
+            num_ref_latents=None,
+            ref_img_index=None,
+            mask_frame_range=None,
+            ref_target_masks=None,
+        )
+
+    tensors = _save_state_dict("model", model, {
+        "in_x": x,
+        "in_timestep": timestep,
+        "in_enc": enc,
+        "in_audio_embs": audio_embs,
+        "out_y": out.float(),
+        "meta_hidden": _i64(hidden),
+        "meta_depth": _i64(depth),
+        "meta_num_heads": _i64(n_heads),
+        "meta_mlp_ratio": _i64(mlp_ratio),
+        "meta_adaln_dim": _i64(adaln_dim),
+        "meta_caption_ch": _i64(caption_ch),
+        "meta_output_dim": _i64(output_dim),
+        "meta_audio_window": _i64(audio_window),
+        "meta_audio_block": _i64(audio_block),
+        "meta_audio_channel": _i64(audio_channel),
+        "meta_intermediate_dim": _i64(intermediate_dim),
+        "meta_context_tokens": _i64(context_tokens),
+        "meta_vae_scale": _i64(vae_scale),
+        "meta_b_t_h_w": _i64(b, t, h, w),
+        "meta_m_text": _i64(m_text),
+        "meta_t_audio": _i64(t_audio),
+    })
+    _save(
+        f"avatar_dit_full/t2v_h{hidden}_d{depth}_b{b}_t{t}_y{h}_x{w}_taudio{t_audio}",
+        tensors,
+    )
+
+
 def extract_avatar_dit():
     """Top-level LongCatVideoAvatarTransformer3DModel — text-to-video forward
     with pre-prepared audio_hidden_states (we bypass the audio preprocessing
@@ -1960,6 +2080,7 @@ LAYERS = {
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
     "avatar_dit_block": extract_avatar_dit_block,
     "avatar_dit": extract_avatar_dit,
+    "avatar_dit_full": extract_avatar_dit_full,
 }
 
 

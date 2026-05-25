@@ -145,6 +145,138 @@ impl LongCatVideoAvatarTransformer3D {
         })
     }
 
+    /// Full text-to-video forward: takes raw `audio_embs` and runs the
+    /// upstream preprocessing pipeline before the block stack.
+    ///
+    /// `audio_embs`: `(B, T_audio, audio_window, audio_block, audio_channel)`.
+    /// The total audio length `T_audio` must be `1 + audio_n_t * vae_scale`
+    /// where `audio_n_t >= N_t - 1` (we take the last `N_t` of `1 + audio_n_t`
+    /// projected frames). For matching N_t exactly: `T_audio = 1 + (N_t-1)*vae_scale`.
+    pub fn forward(
+        &self,
+        hidden_states: &Tensor,
+        timestep: &Tensor,
+        encoder_hidden_states: &Tensor,
+        audio_embs: &Tensor,
+    ) -> Result<Tensor> {
+        let (_, _, t_in, _, _) = hidden_states.dims5()?;
+        let n_t = t_in / self.cfg.patch_size.0;
+        let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t)?;
+        self.forward_with_audio_hidden_states(
+            hidden_states, timestep, encoder_hidden_states, &audio_hidden,
+        )
+    }
+
+    /// Build the `(B*N_t, M, C)` audio context tokens fed to each avatar
+    /// block, from the raw `audio_embs`. Mirrors the einops rearrange
+    /// dance in `avatar/longcat_video_dit_avatar.py:420-450`.
+    ///
+    /// Returns the `(B*N_t, context_tokens, output_dim)` tensor.
+    pub fn prepare_audio_hidden_states(
+        &self,
+        audio_embs: &Tensor,
+        n_t: usize,
+    ) -> Result<Tensor> {
+        let dims = audio_embs.dims();
+        if dims.len() != 5 {
+            candle_core::bail!(
+                "audio_embs must be rank-5 (B, T_audio, audio_window, audio_block, audio_channel), got {:?}",
+                dims
+            );
+        }
+        let (b, t_audio, aw, ab, ac) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
+        if aw != self.cfg.audio_window
+            || ab != self.cfg.audio_block
+            || ac != self.cfg.audio_channel
+        {
+            candle_core::bail!(
+                "audio_embs inner shape ({aw}, {ab}, {ac}) doesn't match config \
+                 (audio_window={}, audio_block={}, audio_channel={})",
+                self.cfg.audio_window, self.cfg.audio_block, self.cfg.audio_channel
+            );
+        }
+        if t_audio < 1 + (n_t.saturating_sub(1)) * self.cfg.vae_scale {
+            candle_core::bail!(
+                "audio_embs T_audio={t_audio} too short for N_t={n_t} with vae_scale={}",
+                self.cfg.vae_scale
+            );
+        }
+
+        // first_frame: audio_embs[:, :1, ...] → (B, 1, W, S, C_a)
+        let first_frame = audio_embs.narrow(1, 0, 1)?.contiguous()?;
+
+        // latter_frame: audio_embs[:, 1:, ...] → (B, T_audio-1, W, S, C_a)
+        let latter = audio_embs.narrow(1, 1, t_audio - 1)?;
+        let audio_n_t = (t_audio - 1) / self.cfg.vae_scale;
+        if audio_n_t * self.cfg.vae_scale != t_audio - 1 {
+            candle_core::bail!(
+                "audio_embs latter length {} not divisible by vae_scale={}",
+                t_audio - 1, self.cfg.vae_scale
+            );
+        }
+        // rearrange "b (n_t n) w s c -> b n_t n w s c" = reshape only.
+        let latter6 = latter
+            .reshape(&[b, audio_n_t, self.cfg.vae_scale, aw, ab, ac][..])?
+            .contiguous()?;
+
+        let middle_index = self.cfg.audio_window / 2;
+        let mi1 = middle_index + 1; // first slice width
+        let m_lo = middle_index;
+        let m_hi = aw; // exclusive
+
+        // latter_first: [:, :, :1, :middle_index+1, ...] → (B, audio_n_t, 1, mi1, S, C_a)
+        // then rearrange "b n_t n w s c -> b n_t (n w) s c" = reshape to (B, audio_n_t, 1*mi1, S, C_a).
+        let latter_first = latter6
+            .narrow(2, 0, 1)? // (B, audio_n_t, 1, W, S, C_a)
+            .narrow(3, 0, mi1)? // (B, audio_n_t, 1, mi1, S, C_a)
+            .contiguous()?
+            .reshape(&[b, audio_n_t, mi1, ab, ac][..])?;
+
+        // latter_last: [:, :, -1:, middle_index:, ...] → (B, audio_n_t, 1, W-middle_index, S, C_a)
+        let last_w = m_hi - m_lo;
+        let latter_last = latter6
+            .narrow(2, self.cfg.vae_scale - 1, 1)? // (B, audio_n_t, 1, W, S, C_a)
+            .narrow(3, m_lo, last_w)? // (B, audio_n_t, 1, W-mi, S, C_a)
+            .contiguous()?
+            .reshape(&[b, audio_n_t, last_w, ab, ac][..])?;
+
+        // latter_middle: [:, :, 1:-1, middle_index:middle_index+1, ...]
+        //   → (B, audio_n_t, vae_scale-2, 1, S, C_a) for vae_scale>=2.
+        let mid_n = self.cfg.vae_scale.saturating_sub(2);
+        let latter_middle = if mid_n == 0 {
+            None
+        } else {
+            Some(
+                latter6
+                    .narrow(2, 1, mid_n)? // (B, audio_n_t, mid_n, W, S, C_a)
+                    .narrow(3, middle_index, 1)? // (B, audio_n_t, mid_n, 1, S, C_a)
+                    .contiguous()?
+                    .reshape(&[b, audio_n_t, mid_n, ab, ac][..])?,
+            )
+        };
+
+        // Concat along W dim: (latter_first, latter_middle, latter_last)
+        let latter_concat = match latter_middle {
+            Some(mid) => Tensor::cat(&[&latter_first, &mid, &latter_last], 2)?,
+            None => Tensor::cat(&[&latter_first, &latter_last], 2)?,
+        };
+        // Final shape: (B, audio_n_t, audio_window + vae_scale - 1, S, C_a)
+
+        // Call audio_proj.
+        let audio_hidden = self.audio_proj.forward(&first_frame, &latter_concat)?;
+        // audio_hidden: (B, 1 + audio_n_t, context_tokens, output_dim)
+
+        // Take last N_t frames.
+        let video_length = audio_hidden.dim(1)?;
+        if video_length < n_t {
+            candle_core::bail!("audio_proj output T={video_length} < N_t={n_t}");
+        }
+        let tail = audio_hidden.narrow(1, video_length - n_t, n_t)?.contiguous()?;
+        // rearrange "b t n c -> (b t) n c" = reshape.
+        let (b_, t_, n_, c_) = tail.dims4()?;
+        tail.reshape((b_ * t_, n_, c_))
+    }
+
     /// Forward with already-prepared audio context tokens. Text-to-video only.
     ///
     /// `hidden_states`: `(B, C_in, T, H, W)` latent volume
