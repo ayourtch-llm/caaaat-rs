@@ -32,8 +32,16 @@ impl RmsNormFp32 {
         let x_f32 = x.to_dtype(DType::F32)?;
         let mean_sq = x_f32.sqr()?.mean_keepdim(D::Minus1)?;
         let inv = (mean_sq + self.eps)?.sqrt()?.recip()?;
+        // Python: `_norm(x.float()).type_as(x) * self.weight`. The cast back
+        // to `orig` reproduces the upstream round-trip (lossy for fp16/bf16),
+        // but the final multiply with the fp32 weight then promotes the
+        // result to fp32. Candle is strict about dtype matching, so cast
+        // `normed` up to the weight's dtype before the broadcast_mul to get
+        // the same promotion behavior.
         let normed = x_f32.broadcast_mul(&inv)?.to_dtype(orig)?;
-        normed.broadcast_mul(&self.weight.to_dtype(orig)?)
+        let weight_dtype = self.weight.dtype();
+        let normed = normed.to_dtype(weight_dtype)?;
+        normed.broadcast_mul(&self.weight)
     }
 }
 

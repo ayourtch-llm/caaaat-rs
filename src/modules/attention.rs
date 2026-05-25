@@ -71,22 +71,12 @@ impl Attention {
         // qkv projection and reshape into (3, B, H, N, D).
         let qkv = self.qkv.forward(x)?; // (B, N, 3*C)
         let qkv = qkv.reshape((b, n, 3, self.num_heads, self.head_dim))?;
-        // Pull out q, k, v as (B, H, N, D).
-        let q = qkv
-            .narrow(2, 0, 1)?
-            .squeeze(2)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = qkv
-            .narrow(2, 1, 1)?
-            .squeeze(2)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = qkv
-            .narrow(2, 2, 1)?
-            .squeeze(2)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        // Pull out q, k, v as (B, H, N, D). RmsNorm + RoPE handle strided
+        // views; the matmul inside SDPA does require contiguous lhs, so we
+        // let SDPA materialize internally rather than copying eagerly here.
+        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
 
         let q = self.q_norm.forward(&q)?;
         let k = self.k_norm.forward(&k)?;
@@ -94,7 +84,8 @@ impl Attention {
 
         let out = scaled_dot_product_attention(&q, &k, &v, self.head_dim)?;
 
-        // (B, H, N, D) -> (B, N, H, D) -> (B, N, C)
+        // (B, H, N, D) -> (B, N, H, D) -> (B, N, C). reshape after a transpose
+        // requires contiguous backing storage, so materialize here.
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n, c))?;
         self.proj.forward(&out)
     }
@@ -136,6 +127,15 @@ impl MultiHeadCrossAttention {
 
     /// `x`: `(B, N, dim)` queries from the latent stream.
     /// `cond`: `(B, M, dim)` conditioning tokens (e.g. text embeddings).
+    ///
+    /// **Scope note:** assumes uniform conditioning length per batch
+    /// element. The Python pipeline supports variable-length conditioning
+    /// (flattens to `(1, sum_M, C)` and passes per-sample `kv_seqlen` for
+    /// varlen attention with implicit masking of padded positions). If
+    /// `cond` here contains padding tokens, those tokens will participate
+    /// in attention rather than being masked out. For padded inputs,
+    /// either trim per-batch beforehand or extend this with an explicit
+    /// attention mask.
     pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
         let (b, n, c) = x.dims3()?;
         let (b_c, m, c_c) = cond.dims3()?;
@@ -153,23 +153,14 @@ impl MultiHeadCrossAttention {
             .q_linear
             .forward(x)?
             .reshape((b, n, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+            .transpose(1, 2)?;
         // kv: (B, M, 2C) → (B, M, 2, H, D) → split → each (B, M, H, D) → (B, H, M, D)
         let kv = self
             .kv_linear
             .forward(cond)?
             .reshape((b, m, 2, self.num_heads, self.head_dim))?;
-        let k = kv
-            .narrow(2, 0, 1)?
-            .squeeze(2)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = kv
-            .narrow(2, 1, 1)?
-            .squeeze(2)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let k = kv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = kv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
 
         let q = self.q_norm.forward(&q)?;
         let k = self.k_norm.forward(&k)?;
@@ -185,8 +176,17 @@ impl MultiHeadCrossAttention {
 // Dense scaled dot-product attention
 // ---------------------------------------------------------------------------
 
-/// `q`: (B, H, N, D), `k`: (B, H, M, D), `v`: (B, H, M, D). Returns (B, H, N, D).
-/// Computed in fp32 for numerical stability, then cast back to q's dtype.
+/// Dense, **fp32-internal** scaled dot-product attention.
+///
+/// `q`: (B, H, N, D), `k`: (B, H, M, D), `v`: (B, H, M, D). Returns (B, H, N, D)
+/// in the input dtype.
+///
+/// The fp32 upcast is intentional — it matches the upstream Python path
+/// (which normalizes q/k in fp32 via RMSNorm and runs softmax in fp32 on
+/// every supported attention backend), and avoids backend-dependent
+/// softmax instability on reduced-precision inputs. This is the project's
+/// "safe default SDPA", not a generic dtype-preserving helper; callers
+/// who specifically want bf16/fp16 softmax should implement it separately.
 pub fn scaled_dot_product_attention(
     q: &Tensor,
     k: &Tensor,
@@ -194,9 +194,9 @@ pub fn scaled_dot_product_attention(
     head_dim: usize,
 ) -> Result<Tensor> {
     let orig = q.dtype();
-    let q = q.to_dtype(DType::F32)?;
-    let k = k.to_dtype(DType::F32)?;
-    let v = v.to_dtype(DType::F32)?;
+    let q = q.to_dtype(DType::F32)?.contiguous()?;
+    let k = k.to_dtype(DType::F32)?.contiguous()?;
+    let v = v.to_dtype(DType::F32)?.contiguous()?;
     let scale = 1.0 / (head_dim as f64).sqrt();
     // (B,H,N,D) @ (B,H,D,M) → (B,H,N,M)
     let scores = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
