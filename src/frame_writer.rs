@@ -39,10 +39,13 @@ fn frames_to_u8_buffers(frames: &Tensor) -> Result<Vec<Vec<u8>>> {
         let start = fi * per_frame;
         let mut buf = Vec::with_capacity(per_frame);
         for &v in &flat[start..start + per_frame] {
-            // 256 * v rounded; matches the standard f32→u8 quantization
-            // (PIL's `Image.fromarray((arr*255).clip(0,255).astype(u8))`
-            // round-half-down). Using 255.0 * v keeps the output range
-            // exactly [0, 255] for v ∈ [0, 1].
+            // Nearest-rounding f32 → u8. Matches the typical video
+            // postprocess `(x * 255).round().to(uint8)` used by
+            // diffusers' VideoProcessor (note: this is NOT what
+            // `numpy.asarray(x*255).astype(u8)` / PIL does — that
+            // path truncates instead of rounds). Rounding produces
+            // closer-to-true intensity at the cost of treating 0.5
+            // as 128 rather than 127.
             let scaled = (v * 255.0).round();
             buf.push(scaled.clamp(0.0, 255.0) as u8);
         }

@@ -679,13 +679,12 @@ pub fn generate_avc_with_embeds(
     if num_cond_frames == 0 {
         candle_core::bail!("avc: num_cond_frames must be >= 1");
     }
-    if (num_cond_frames - 1) % cfg.vae_scale_temporal != 0 {
-        candle_core::bail!(
-            "avc: (num_cond_frames - 1) = {} must be divisible by vae_scale_temporal = {}",
-            num_cond_frames - 1,
-            cfg.vae_scale_temporal
-        );
-    }
+    // No `(num_cond_frames - 1) % vae_scale_temporal == 0` check here:
+    // Python uses integer division (`num_cond_latents = 1 + (num_cond_frames - 1) //
+    // vae_scale_temporal`, see pipeline_longcat_video_avatar.py:321) and does NOT
+    // require divisibility. The downstream `t_cond == num_cond_latents` validation
+    // below catches genuine mismatches (e.g. the VAE encoder outputting a different
+    // latent count than the formula predicts).
     if prompt_attention_mask.is_some() != negative_prompt_attention_mask.is_some() {
         candle_core::bail!(
             "generate_avc_with_embeds: prompt_attention_mask and \
