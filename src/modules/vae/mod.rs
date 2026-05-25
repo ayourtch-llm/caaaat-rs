@@ -26,3 +26,4 @@
 pub mod blocks;
 pub mod feat_cache;
 pub mod primitives;
+pub mod structural;

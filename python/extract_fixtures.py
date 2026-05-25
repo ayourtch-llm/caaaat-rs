@@ -1172,6 +1172,149 @@ def extract_vae_blocks() -> None:
         _save(f"vae_blocks/resample_{mode_name}_d{dim}_chunks", tensors)
 
 
+# ---------------------------------------------------------------------------
+# Wan VAE structural blocks: WanMidBlock, WanResidualDown/UpBlock, WanUpBlock
+# ---------------------------------------------------------------------------
+
+
+def _count_causal(module) -> int:
+    return sum(1 for m in module.modules() if m.__class__.__name__ == "WanCausalConv3d")
+
+
+def _run_chunked(module, chunk_sizes, dim, h, w, kwargs_extra=None, x_seed=12345):
+    """Run a module on a sequence of chunks with a fresh feat_cache.
+    Returns (n_slots, inputs, outputs)."""
+    n_slots = _count_causal(module)
+    feat_cache = [None] * n_slots
+    inputs, outputs = [], []
+    torch.manual_seed(x_seed)
+    for i, cs in enumerate(chunk_sizes):
+        feat_idx = [0]
+        x = torch.randn(1, dim, cs, h, w, dtype=torch.float32)
+        inputs.append(x.clone())
+        extra = {}
+        if kwargs_extra is not None:
+            extra = kwargs_extra(i, cs)
+        with torch.no_grad():
+            y = module(x, feat_cache=feat_cache, feat_idx=feat_idx, **extra)
+        outputs.append(y.float().clone())
+    return n_slots, inputs, outputs
+
+
+def _save_chunked(rel, module, n_slots, inputs, outputs, dim, chunk_sizes, extra_meta=None):
+    tensors = _save_state_dict("m", module, {
+        "meta_dim": _i64(dim),
+        "meta_n_chunks": _i64(len(chunk_sizes)),
+        "meta_n_slots": _i64(n_slots),
+        "meta_chunk_sizes": _i64(*chunk_sizes),
+    })
+    if extra_meta is not None:
+        tensors.update(extra_meta)
+    for i, (xc, yc) in enumerate(zip(inputs, outputs)):
+        tensors[f"in_chunk{i}"] = xc.contiguous()
+        tensors[f"out_chunk{i}"] = yc.contiguous()
+    _save(rel, tensors)
+
+
+def extract_vae_structural() -> None:
+    from longcat_video.modules.autoencoder_kl_wan import (
+        WanMidBlock, WanResidualDownBlock, WanResidualUpBlock, WanUpBlock,
+    )
+
+    print("[vae_structural]")
+
+    # --- WanMidBlock --- (resnet[0] -> for each attn: attn -> resnet[1+])
+    for dim, num_layers in [(8, 1), (16, 1)]:
+        _set_seed(dim * 10 + num_layers)
+        mb = WanMidBlock(dim=dim, num_layers=num_layers).eval()
+        with torch.no_grad():
+            for p in mb.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        chunk_sizes = [1, 4]
+        n_slots, ins, outs = _run_chunked(mb, chunk_sizes, dim, 4, 4)
+        _save_chunked(
+            f"vae_structural/midblock_d{dim}_layers{num_layers}",
+            mb, n_slots, ins, outs, dim, chunk_sizes,
+        )
+
+    # --- WanResidualDownBlock --- (residual stack + optional downsample + avg_shortcut)
+    for in_d, out_d, num_res, temp_down, down_flag in [
+        (4, 8, 2, True, True),    # full path with downsample3d
+        (8, 8, 1, False, False),  # no downsample
+    ]:
+        _set_seed(in_d * 100 + out_d + num_res + int(temp_down) + int(down_flag))
+        rdb = WanResidualDownBlock(
+            in_d, out_d, dropout=0.0, num_res_blocks=num_res,
+            temperal_downsample=temp_down, down_flag=down_flag,
+        ).eval()
+        with torch.no_grad():
+            for p in rdb.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        chunk_sizes = [1, 4]
+        n_slots, ins, outs = _run_chunked(rdb, chunk_sizes, in_d, 4, 4)
+        _save_chunked(
+            f"vae_structural/resdown_i{in_d}_o{out_d}_r{num_res}_td{int(temp_down)}_d{int(down_flag)}",
+            rdb, n_slots, ins, outs, in_d, chunk_sizes,
+            extra_meta={"meta_in_out": _i64(in_d, out_d), "meta_num_res": _i64(num_res),
+                        "meta_flags": _i64(int(temp_down), int(down_flag))},
+        )
+
+    # --- WanResidualUpBlock --- (resnet stack + optional upsample + avg_shortcut)
+    # first_chunk kwarg defaults to False for all but the first call.
+    for in_d, out_d, num_res, temp_up, up_flag in [
+        (8, 4, 2, True, True),
+        (8, 8, 1, False, False),
+    ]:
+        _set_seed(in_d * 100 + out_d + num_res + int(temp_up) + int(up_flag))
+        rub = WanResidualUpBlock(
+            in_dim=in_d, out_dim=out_d, num_res_blocks=num_res, dropout=0.0,
+            temperal_upsample=temp_up, up_flag=up_flag,
+        ).eval()
+        with torch.no_grad():
+            for p in rub.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        chunk_sizes = [1, 4, 4]
+        def kw(i, cs):
+            return {"first_chunk": i == 0}
+        n_slots, ins, outs = _run_chunked(
+            rub, chunk_sizes, in_d, 4, 4, kwargs_extra=kw,
+        )
+        _save_chunked(
+            f"vae_structural/resup_i{in_d}_o{out_d}_r{num_res}_tu{int(temp_up)}_u{int(up_flag)}",
+            rub, n_slots, ins, outs, in_d, chunk_sizes,
+            extra_meta={"meta_in_out": _i64(in_d, out_d), "meta_num_res": _i64(num_res),
+                        "meta_flags": _i64(int(temp_up), int(up_flag))},
+        )
+
+    # --- WanUpBlock --- (non-residual variant; resnet stack + optional upsample)
+    for in_d, out_d, num_res, mode in [
+        (8, 8, 2, "upsample3d"),
+        (8, 4, 1, "upsample2d"),
+        (8, 8, 1, None),  # no upsampler
+    ]:
+        _set_seed(in_d * 1000 + out_d + num_res + (hash(mode) & 0xff))
+        ub = WanUpBlock(
+            in_dim=in_d, out_dim=out_d, num_res_blocks=num_res,
+            dropout=0.0, upsample_mode=mode,
+        ).eval()
+        with torch.no_grad():
+            for p in ub.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        chunk_sizes = [1, 4, 4]
+        def kw(i, cs):
+            return {}
+        n_slots, ins, outs = _run_chunked(
+            ub, chunk_sizes, in_d, 4, 4, kwargs_extra=kw,
+        )
+        mode_tag = mode if mode is not None else "none"
+        _save_chunked(
+            f"vae_structural/upblock_i{in_d}_o{out_d}_r{num_res}_m{mode_tag}",
+            ub, n_slots, ins, outs, in_d, chunk_sizes,
+            extra_meta={"meta_in_out": _i64(in_d, out_d), "meta_num_res": _i64(num_res),
+                        "meta_mode": _i64(0 if mode is None else (1 if mode == "upsample2d" else 2))},
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -1184,6 +1327,7 @@ LAYERS = {
     "conv3d": extract_conv3d,
     "vae_primitives": extract_vae_primitives,
     "vae_blocks": extract_vae_blocks,
+    "vae_structural": extract_vae_structural,
 }
 
 
