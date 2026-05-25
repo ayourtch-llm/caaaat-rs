@@ -37,6 +37,11 @@ serde_json = "1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 html-escape = "0.2"
 
+# Output-side: PNG encoder for the frame writer. PNG-only feature set
+# keeps the dep tiny — no JPEG / GIF / TIFF / etc. infrastructure that
+# we don't use.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # Optional — only pulled in when the `serve` feature is enabled.
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", optional = true }
