@@ -65,6 +65,7 @@ fn pipeline_t2v_loop_cfg_zero_tiny() {
         &fix["in_initial_latents"],
         &fix["in_prompt_embeds_cat"],
         guidance_scale,
+        DType::F32,
     )
     .expect("denoise_t2v");
 

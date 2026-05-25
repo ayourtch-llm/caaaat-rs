@@ -146,6 +146,8 @@ pub fn generate_t2v_with_embeds(
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
 ) -> Result<Tensor> {
     if use_distill {
         candle_core::bail!(
@@ -178,14 +180,27 @@ pub fn generate_t2v_with_embeds(
     let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?;
 
     // 4. Denoise (production CFG-Zero + sign-flip loop).
-    let trajectory = denoise_t2v(dit, scheduler, &latents, &prompt_embeds_cat, guidance_scale)?;
+    let trajectory = denoise_t2v(
+        dit,
+        scheduler,
+        &latents,
+        &prompt_embeds_cat,
+        guidance_scale,
+        dit_dtype,
+    )?;
     let final_latents = trajectory
         .last()
         .expect("trajectory has at least 1 element")
         .clone();
 
     // 5. Decode + postprocess.
-    decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std)
+    decode_video(
+        vae,
+        &final_latents,
+        &cfg.latents_mean,
+        &cfg.latents_std,
+        vae_dtype,
+    )
 }
 
 /// Final frame postprocess applied after VAE decode. Mirrors
@@ -222,8 +237,13 @@ pub fn decode_video(
     latents: &Tensor,
     latents_mean: &[f32],
     latents_std: &[f32],
+    vae_dtype: DType,
 ) -> Result<Tensor> {
-    let denorm = denormalize_latents(latents, latents_mean, latents_std)?;
+    // `latents.to(vae.dtype)` upstream — matters once the real bf16
+    // VAE checkpoint is loaded (otherwise the in-place broadcast_sub
+    // inside denormalize would dtype-mismatch).
+    let latents = latents.to_dtype(vae_dtype)?;
+    let denorm = denormalize_latents(&latents, latents_mean, latents_std)?;
     let video = vae.decode(&denorm)?;
     frames_postprocess(&video)
 }
@@ -254,6 +274,7 @@ pub fn denoise_t2v(
     initial_latents: &Tensor,
     prompt_embeds_cat: &Tensor,
     guidance_scale: f64,
+    dit_dtype: DType,
 ) -> Result<Vec<Tensor>> {
     let span = info_span!(
         "denoise_t2v",
@@ -263,6 +284,9 @@ pub fn denoise_t2v(
     let _enter = span.enter();
 
     let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
+    // Trajectory stays in fp32 (scheduler.step output dtype) to avoid
+    // losing precision across steps. Per-step DiT inputs get cast to
+    // `dit_dtype` to match the Python pipeline's `.to(dit_dtype)` calls.
     let mut latents = initial_latents.clone();
     let mut trajectory = Vec::with_capacity(timesteps_host.len() + 1);
     trajectory.push(latents.clone());
@@ -275,20 +299,25 @@ pub fn denoise_t2v(
             prompt_embeds_cat.dim(0)?
         );
     }
+    // Cast the (caller-provided) prompt embeds to dit_dtype once; matches
+    // Python's `prompt_embeds.to(dit_dtype)` inside encode_prompt.
+    let prompt_embeds_cat = prompt_embeds_cat.to_dtype(dit_dtype)?;
 
     for (i, &t) in timesteps_host.iter().enumerate() {
         debug!(step = i, t = t, "denoise_t2v step");
 
-        // 1. Double the latent batch.
-        let latent_input = Tensor::cat(&[&latents, &latents], 0)?;
-        // 2. Per-element timestep, broadcast over 2B.
-        let t_batch = Tensor::from_vec(vec![t; 2 * b], (2 * b,), latents.device())?;
+        // 1. Double the latent batch, cast to dit_dtype (matches
+        //    `latent_model_input.to(dit_dtype)` upstream).
+        let latent_input = Tensor::cat(&[&latents, &latents], 0)?.to_dtype(dit_dtype)?;
+        // 2. Per-element timestep, broadcast over 2B, in dit_dtype.
+        let t_batch =
+            Tensor::from_vec(vec![t; 2 * b], (2 * b,), latents.device())?.to_dtype(dit_dtype)?;
 
         // 3. Single DiT forward with the doubled batch.
         let noise_pred = model.forward(
             &latent_input,
             &t_batch,
-            prompt_embeds_cat,
+            &prompt_embeds_cat,
             None,  // no encoder_attention_mask
             false, // no text_tokens_zero_pad
         )?;
