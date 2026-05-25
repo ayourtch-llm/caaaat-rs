@@ -2089,6 +2089,69 @@ def extract_avatar_rope_1d():
         )
 
 
+def extract_text_encoder_relbias():
+    from transformers.models.umt5.configuration_umt5 import UMT5Config
+    from transformers.models.umt5.modeling_umt5 import UMT5Attention
+
+    print("[text_encoder_relbias]")
+
+    # Cover several (q_len, k_len, num_buckets, max_distance, n_heads)
+    # combinations. The LongCat config uses the UMT5 defaults
+    # (num_buckets=32, max_distance=128). num_heads varies by checkpoint
+    # size; pick a couple to exercise the embedding-table shape.
+    cases = [
+        # (q_len, k_len, num_buckets, max_distance, n_heads, seed)
+        (8, 8, 32, 128, 6, 100),
+        (16, 24, 32, 128, 8, 101),
+        (32, 32, 64, 256, 4, 102),
+        (1, 8, 32, 128, 2, 103),
+    ]
+    for q_len, k_len, num_buckets, max_distance, n_heads, seed in cases:
+        _set_seed(seed)
+        cfg = UMT5Config(
+            d_model=n_heads * 8,
+            d_kv=8,
+            num_heads=n_heads,
+            d_ff=32,
+            num_layers=1,
+            relative_attention_num_buckets=num_buckets,
+            relative_attention_max_distance=max_distance,
+            dropout_rate=0.0,
+            is_decoder=False,
+        )
+        attn = UMT5Attention(cfg, has_relative_attention_bias=True, layer_idx=0)
+        attn.eval()
+
+        # 1) Bucket map.
+        # Reproduce the bucket computation _relative_position_bucket
+        # does internally so we can fixture it. Same construction as
+        # UMT5Attention.compute_bias.
+        context_position = torch.arange(q_len, dtype=torch.long)[:, None]
+        memory_position = torch.arange(k_len, dtype=torch.long)[None, :]
+        relative_position = memory_position - context_position
+        bucket_idx = attn._relative_position_bucket(relative_position)  # (q,k)
+
+        # 2) Full bias: (1, n_heads, q_len, k_len)
+        with torch.no_grad():
+            bias = attn.compute_bias(q_len, k_len)
+        weights = attn.relative_attention_bias.weight.detach().contiguous()
+
+        tag = f"q{q_len}_k{k_len}_b{num_buckets}_d{max_distance}_h{n_heads}"
+        _save(
+            f"text_encoder_relbias/{tag}",
+            {
+                "out_buckets": bucket_idx.to(torch.int64).contiguous(),
+                "out_bias": bias.float().contiguous(),
+                "weight.relative_attention_bias.weight": weights.float(),
+                "meta_q_len": _i64(q_len),
+                "meta_k_len": _i64(k_len),
+                "meta_num_buckets": _i64(num_buckets),
+                "meta_max_distance": _i64(max_distance),
+                "meta_n_heads": _i64(n_heads),
+            },
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -2112,6 +2175,7 @@ LAYERS = {
     "avatar_dit": extract_avatar_dit,
     "avatar_dit_full": extract_avatar_dit_full,
     "diagonal_gaussian": extract_diagonal_gaussian,
+    "text_encoder_relbias": extract_text_encoder_relbias,
 }
 
 
