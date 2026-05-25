@@ -195,31 +195,48 @@ pub fn layer_bucket_and_interpolate(
     Ok(stacked)
 }
 
-/// Centered audio-window gather, mirroring `run_demo_avatar_*.py:219`:
+/// Centered audio-window gather, mirroring `run_demo_avatar_*.py:219`.
 ///
+/// Accepts either:
+/// * `(T_full, 5, D)` — single audio source. The leading batch dim of
+///   the result is 1, matching `audio_emb[None, ...]` in the demo.
+/// * `(B, T_full, 5, D)` — already-batched audio sources (one per video
+///   in the current denoise run); the windowing is applied per-batch.
+///
+/// Inner formula (per batch row, demo-style):
 ///   indices = arange(2*2+1) - 2 = [-2,-1,0,1,2]   (window=5)
 ///   center_indices = arange(0, audio_stride*num_frames, audio_stride)
 ///                    .unsqueeze(1) + indices.unsqueeze(0)
 ///   center_indices = clamp(center_indices, 0, T_full-1)
-///   audio_emb = full_audio_emb[center_indices][None,...]
+///   audio_emb[b] = full_audio_emb[b, center_indices]
 ///
-/// `full_audio_emb` is the `(T_full, 5, D)` output of
-/// `layer_bucket_and_interpolate` (already squeezed to drop its batch
-/// axis). Result: `(1, num_frames, 5, 5, D)` matching the avatar dit's
-/// `(B, T_audio, audio_window, audio_block, audio_channel)` input
-/// contract.
-///
-/// The 5 window members are temporally adjacent audio frames; the inner
-/// 5 are the Whisper-bucket axis from `layer_bucket_and_interpolate`.
-/// Codex review: "the 5 is a fixed layer-bucket stack, not a generic
-/// sequence axis" — we treat it as such by preserving its position
-/// throughout and asserting size 5.
+/// Result: `(B, num_frames, 5, 5, D)` matching the avatar dit's
+/// `(B, T_audio, audio_window, audio_block, audio_channel)` input.
+/// The 5 window members are temporally adjacent audio frames; the
+/// inner 5 are the Whisper-bucket axis from
+/// `layer_bucket_and_interpolate`. Codex review: "the 5 is a fixed
+/// layer-bucket stack, not a generic sequence axis" — we treat it as
+/// such by preserving its position throughout and asserting size 5.
 pub fn window_audio_emb(
     full_audio_emb: &Tensor,
     num_frames: usize,
     audio_stride: usize,
 ) -> Result<Tensor> {
-    let (t_full, n_buckets, d) = full_audio_emb.dims3()?;
+    // Promote rank-3 input to rank-4 (B=1) so the rest of the code is
+    // batch-agnostic.
+    let (b, t_full, n_buckets, d, was_unbatched) = match full_audio_emb.dims() {
+        [t_full, n_buckets, d] => (1usize, *t_full, *n_buckets, *d, true),
+        [b, t_full, n_buckets, d] => (*b, *t_full, *n_buckets, *d, false),
+        other => candle_core::bail!(
+            "window_audio_emb: expected rank-3 (T_full, 5, D) or rank-4 (B, T_full, 5, D), got {:?}",
+            other
+        ),
+    };
+    let full_4d = if was_unbatched {
+        full_audio_emb.unsqueeze(0)?
+    } else {
+        full_audio_emb.clone()
+    };
     if n_buckets != AUDIO_BUCKETS {
         candle_core::bail!(
             "window_audio_emb: expected bucket dim {AUDIO_BUCKETS}, got {n_buckets}"
@@ -230,21 +247,29 @@ pub fn window_audio_emb(
     }
 
     let window = AUDIO_BUCKETS; // 5 — same numeric value, different role
-    // Build the (num_frames * 5,) gather index flat (clamped to [0, T_full-1]).
-    let mut flat_idx = Vec::with_capacity(num_frames * window);
+    // Per-batch index_select on the T_full axis. We build one shared
+    // gather-index of length `num_frames * 5` (clamped to [0, T_full-1])
+    // and apply it independently to each batch row, then stack.
     let max_idx = (t_full as i64) - 1;
+    let mut flat_idx = Vec::with_capacity(num_frames * window);
     for f in 0..num_frames {
         let center = (f as i64) * (audio_stride as i64);
         for k in 0..window {
             let raw = center + (k as i64) - 2;
-            let clamped = raw.clamp(0, max_idx);
-            flat_idx.push(clamped as u32);
+            flat_idx.push(raw.clamp(0, max_idx) as u32);
         }
     }
     let idx = Tensor::from_vec(flat_idx, num_frames * window, full_audio_emb.device())?;
-    // Advanced index: (num_frames*5, 5, D), then reshape to (num_frames, 5, 5, D).
-    let gathered = full_audio_emb.index_select(&idx, 0)?;
-    let windowed = gathered.reshape((num_frames, window, n_buckets, d))?;
-    // Add leading batch dim → (1, num_frames, 5, 5, D).
-    windowed.unsqueeze(0)
+
+    let mut windowed_rows = Vec::with_capacity(b);
+    for bi in 0..b {
+        let row = full_4d.narrow(0, bi, 1)?.squeeze(0)?; // (T_full, 5, D)
+        // index_select on dim 0 → (num_frames*5, 5, D), reshape →
+        // (num_frames, 5, 5, D).
+        let gathered = row.index_select(&idx, 0)?;
+        let reshaped = gathered.reshape((num_frames, window, n_buckets, d))?;
+        windowed_rows.push(reshaped);
+    }
+    // Stack batch rows → (B, num_frames, 5, 5, D).
+    Tensor::stack(&windowed_rows, 0)
 }

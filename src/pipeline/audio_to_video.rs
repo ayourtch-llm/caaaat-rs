@@ -7,6 +7,14 @@
 //! interpolate` + `window_audio_emb` separately and pass the
 //! `audio_embs` tensor here).
 //!
+//! **Scope:** this is the `at2v` (audio-driven *text*-to-video) path
+//! specifically. The companion `ai2v` (audio-driven image-to-video,
+//! lines 870-1150) and `avc` (audio-driven video continuation, lines
+//! 1152+) paths add `num_cond_latents` handling — they pin the first
+//! frame(s) of the latent volume, zero those timesteps, and only step
+//! the trailing portion. Those land as separate orchestrators when
+//! needed.
+//!
 //! Per-step schedule (the part that differs from t2v):
 //!
 //!   # First pass: doubled-batch (uncond_text, cond) with audio conditioning
@@ -25,6 +33,14 @@
 //!
 //! Two model forwards per step (vs. one for t2v), but uses a flat CFG
 //! mix rather than CFG-Zero's optimized_scale.
+//!
+//! **Known scope gap (mirrors the existing avatar DiT limitation):**
+//! `LongCatVideoAvatarTransformer3D::forward` currently ignores
+//! encoder attention masks (`src/modules/avatar/dit.rs:331` — "matches
+//! base DiT's strict-mode assumption"). The orchestrator accepts mask
+//! params for forward compatibility but cannot yet thread them through
+//! the DiT. Same gap as the t2v path had until the encoder_attention_
+//! mask plumbing landed there.
 
 use candle_core::{DType, Device, Result, Tensor};
 use tracing::{debug, info_span};
@@ -47,12 +63,20 @@ use crate::pipeline::text_to_video::{
 /// `audio_embs` must be in `(B, T_audio, 5, 5, 1280)` shape for the
 /// shipped avatar-v1.5 checkpoint. The first dim must equal
 /// `prompt_embeds.dim(0)` (= B*num_videos_per_prompt).
+#[allow(clippy::too_many_arguments)]
 pub fn generate_at2v_with_embeds(
     dit: &LongCatVideoAvatarTransformer3D,
     vae: &AutoencoderKLWan,
     scheduler: &mut FlowMatchEulerDiscreteScheduler,
     prompt_embeds: &Tensor,
     negative_prompt_embeds: &Tensor,
+    // Reserved for the eventual avatar-DiT mask plumbing — see module
+    // docstring. The orchestrator accepts the masks (so call sites are
+    // future-proof) but currently asserts that callers pass `None` if
+    // the DiT doesn't consume them, to avoid silently dropping a mask
+    // the caller expected to take effect.
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
     audio_embs: &Tensor,
     height: usize,
     width: usize,
@@ -79,6 +103,17 @@ pub fn generate_at2v_with_embeds(
             "audio_embs batch ({}) must match prompt_embeds batch ({})",
             audio_embs.dim(0)?,
             batch_size
+        );
+    }
+    // Until the avatar DiT grows mask support, refuse to silently drop
+    // a mask a caller asked us to apply. Allowing both to be None keeps
+    // the public API forward-compatible with the t2v signature.
+    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+        candle_core::bail!(
+            "generate_at2v_with_embeds: prompt_attention_mask / \
+             negative_prompt_attention_mask not yet threaded through \
+             LongCatVideoAvatarTransformer3D (see module docstring). \
+             Pass None for now."
         );
     }
 

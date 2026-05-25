@@ -29,11 +29,16 @@ fn check(rel: &str) {
 }
 
 #[test]
-fn tf60_d16_nf25_st1() {
-    check("whisper_audio_window/tf60_d16_nf25_st1");
+fn b1_tf60_d16_nf25_st1() {
+    check("whisper_audio_window/b1_tf60_d16_nf25_st1");
 }
 
 #[test]
-fn tf40_d24_nf25_st2() {
-    check("whisper_audio_window/tf40_d24_nf25_st2");
+fn b1_tf40_d24_nf25_st2() {
+    check("whisper_audio_window/b1_tf40_d24_nf25_st2");
+}
+
+#[test]
+fn b2_tf60_d16_nf12_st1() {
+    check("whisper_audio_window/b2_tf60_d16_nf12_st1");
 }

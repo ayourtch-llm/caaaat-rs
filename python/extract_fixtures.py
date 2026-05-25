@@ -2957,18 +2957,27 @@ def extract_whisper_audio_window():
     5, 5, D)` tensor passed as `audio_embs` to the avatar DiT.
     """
     print("[whisper_audio_window]")
-    # (T_full, D, num_frames, audio_stride, seed)
+    # (T_full, D, num_frames, audio_stride, batch, seed)
+    # batch is the leading B dim added to full_audio_emb; the demo path
+    # uses B=1 (input is 3-D, output is 4-D after the [None,...]).
+    # Multi-batch cases exercise the rank-4 path the Rust helper accepts.
     cases = [
         # 25 fps with stride=1: window cleanly inside T_full.
-        (60, 16, 25, 1, 900),
+        (60, 16, 25, 1, 1, 900),
         # Boundary case: num_frames * audio_stride > T_full, clamping kicks in.
-        (40, 24, 25, 2, 901),
+        (40, 24, 25, 2, 1, 901),
+        # B=2 batched audio sources (e.g., num_videos_per_prompt > 1).
+        (60, 16, 12, 1, 2, 902),
     ]
-    for t_full, d, num_frames, audio_stride, seed in cases:
+    for t_full, d, num_frames, audio_stride, b, seed in cases:
         _set_seed(seed)
-        full_audio_emb = torch.randn(t_full, 5, d)
+        if b == 1:
+            full_audio_emb = torch.randn(t_full, 5, d)
+        else:
+            full_audio_emb = torch.randn(b, t_full, 5, d)
 
-        # Mirror the demo script *exactly*.
+        # Mirror the demo script *exactly* for the B=1 path; for the
+        # batched path apply the same windowing per row and stack.
         indices = torch.arange(2 * 2 + 1) - 2
         audio_start_idx = 0
         audio_end_idx = audio_start_idx + audio_stride * num_frames
@@ -2977,7 +2986,11 @@ def extract_whisper_audio_window():
             + indices.unsqueeze(0)
         )
         center_indices = torch.clamp(center_indices, min=0, max=t_full - 1)
-        audio_emb = full_audio_emb[center_indices][None, ...]
+        if b == 1:
+            audio_emb = full_audio_emb[center_indices][None, ...]
+        else:
+            rows = [full_audio_emb[bi][center_indices] for bi in range(b)]
+            audio_emb = torch.stack(rows, dim=0)
 
         tensors = {
             "in_full_audio_emb": full_audio_emb.float().contiguous(),
@@ -2986,8 +2999,9 @@ def extract_whisper_audio_window():
             "meta_d": _i64(d),
             "meta_num_frames": _i64(num_frames),
             "meta_audio_stride": _i64(audio_stride),
+            "meta_batch": _i64(b),
         }
-        tag = f"tf{t_full}_d{d}_nf{num_frames}_st{audio_stride}"
+        tag = f"b{b}_tf{t_full}_d{d}_nf{num_frames}_st{audio_stride}"
         _save(f"whisper_audio_window/{tag}", tensors)
 
 
