@@ -2923,10 +2923,12 @@ def extract_whisper_audio_emb():
             for f in feats:
                 trimmed = f[:, :truncate_to, :]  # (B, t_keep, d)
                 # F.interpolate wants (B, C, L) with mode='linear', so reshape
-                # to put d as channel and t as length.
+                # to put d as channel and t as length. The avatar pipeline
+                # calls this with align_corners=True (see
+                # `pipeline_longcat_video_avatar.py:568`).
                 bc = trimmed.permute(0, 2, 1).contiguous()  # (B, d, t_keep)
                 interp = F.interpolate(
-                    bc, size=video_length, mode="linear", align_corners=False
+                    bc, size=video_length, mode="linear", align_corners=True
                 )
                 interp = interp.permute(0, 2, 1).contiguous()  # (B, T_video, d)
                 resampled.append(interp)

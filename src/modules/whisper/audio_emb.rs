@@ -46,11 +46,25 @@ const BUCKETS_V3: [(usize, usize, bool); AUDIO_BUCKETS] = [
 ];
 
 /// Linearly interpolate `x` from `src_len` frames to `dst_len` along
-/// `dim`. Matches `torch.nn.functional.interpolate(mode='linear',
-/// align_corners=False)` for a 1-D temporal axis. Implemented as
-/// `gather`-style index_select with two adjacent indices per output
-/// frame, blended by a fp32 weight, then cast back to input dtype.
-fn linear_interp_time(x: &Tensor, src_len: usize, dst_len: usize, dim: usize) -> Result<Tensor> {
+/// `dim`. Matches `torch.nn.functional.interpolate(mode='linear', ...)`
+/// for a 1-D temporal axis. The `align_corners` flag picks the position
+/// formula:
+///
+/// * `align_corners = false` (PyTorch default): `p = (i+0.5)*src/dst - 0.5`
+/// * `align_corners = true`  : `p = i * (src-1)/(dst-1)`
+///
+/// The avatar audio path uses `align_corners=True` (see
+/// `pipeline_longcat_video_avatar.py:568`); other callers may pick the
+/// PyTorch default.
+///
+/// Implemented as `index_select` lo/hi gather + fp32 weight blend.
+fn linear_interp_time(
+    x: &Tensor,
+    src_len: usize,
+    dst_len: usize,
+    dim: usize,
+    align_corners: bool,
+) -> Result<Tensor> {
     if src_len == dst_len {
         return Ok(x.clone());
     }
@@ -60,13 +74,21 @@ fn linear_interp_time(x: &Tensor, src_len: usize, dst_len: usize, dim: usize) ->
     let device = x.device();
     let src_dtype = x.dtype();
 
-    // align_corners=False formula: position = (i + 0.5) * src_len/dst_len - 0.5
-    let scale = src_len as f64 / dst_len as f64;
     let mut idx_lo = vec![0u32; dst_len];
     let mut idx_hi = vec![0u32; dst_len];
     let mut w_hi = vec![0f32; dst_len];
     for i in 0..dst_len {
-        let p = (i as f64 + 0.5) * scale - 0.5;
+        let p = if align_corners {
+            // p = i * (src_len-1) / (dst_len-1); special case dst_len == 1.
+            if dst_len == 1 {
+                0.0
+            } else {
+                (i as f64) * ((src_len - 1) as f64) / ((dst_len - 1) as f64)
+            }
+        } else {
+            let scale = src_len as f64 / dst_len as f64;
+            (i as f64 + 0.5) * scale - 0.5
+        };
         let p_clamped = p.clamp(0.0, (src_len - 1) as f64);
         let lo = p_clamped.floor() as i64;
         let hi = (lo + 1).min(src_len as i64 - 1).max(0);
@@ -157,11 +179,12 @@ pub fn layer_bucket_and_interpolate(
     }
 
     // Truncate, then interpolate each bucket from `truncate_to` frames to
-    // `video_length` frames along the time axis (dim=1).
+    // `video_length` frames along the time axis (dim=1). The avatar
+    // pipeline calls `F.interpolate(..., align_corners=True)` here.
     let mut resampled = Vec::with_capacity(AUDIO_BUCKETS);
     for f in feats.iter() {
         let trimmed = f.narrow(1, 0, truncate_to)?;
-        let interp = linear_interp_time(&trimmed, truncate_to, video_length, 1)?;
+        let interp = linear_interp_time(&trimmed, truncate_to, video_length, 1, true)?;
         resampled.push(interp);
     }
 
