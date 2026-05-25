@@ -153,32 +153,46 @@ pub struct EncodedPrompt {
 ///
 /// `tokenizer` is `&mut` because `tokenize_padded` reconfigures
 /// per-call padding/truncation on the inner HF tokenizer.
+///
+/// `prompts` and `negative_prompts` are slices to match Python's
+/// `Union[str, List[str]]` — pass a single-element slice for the
+/// single-prompt case. If `negative_prompts` is `Some`, it must have
+/// the same length as `prompts`.
 pub fn encode_prompt(
     tokenizer: &mut Umt5Tokenizer,
     text_encoder: &Umt5EncoderStack,
-    prompt: &str,
-    negative_prompt: Option<&str>,
+    prompts: &[&str],
+    negative_prompts: Option<&[&str]>,
     num_videos_per_prompt: usize,
     max_sequence_length: usize,
     device: &Device,
     dtype: DType,
 ) -> Result<EncodedPrompt> {
     assert!(num_videos_per_prompt >= 1, "num_videos_per_prompt must be >= 1");
+    assert!(!prompts.is_empty(), "prompts must be non-empty");
+    if let Some(neg) = negative_prompts {
+        assert_eq!(
+            prompts.len(),
+            neg.len(),
+            "negative_prompts length must match prompts"
+        );
+    }
+
     let (pos_embeds, pos_mask) = encode_one(
         tokenizer,
         text_encoder,
-        &[prompt],
+        prompts,
         num_videos_per_prompt,
         max_sequence_length,
         device,
         dtype,
     )?;
-    let (neg_embeds, neg_mask) = match negative_prompt {
+    let (neg_embeds, neg_mask) = match negative_prompts {
         Some(neg) => {
             let (e, m) = encode_one(
                 tokenizer,
                 text_encoder,
-                &[neg],
+                neg,
                 num_videos_per_prompt,
                 max_sequence_length,
                 device,

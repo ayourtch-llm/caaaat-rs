@@ -73,7 +73,7 @@ fn encode_prompt_no_negative_shapes() {
     let out = encode_prompt(
         &mut tok,
         &enc,
-        "the cat sat on the mat",
+        &["the cat sat on the mat"],
         None,
         1,
         8,
@@ -99,8 +99,8 @@ fn encode_prompt_with_negative_shapes_match() {
     let out = encode_prompt(
         &mut tok,
         &enc,
-        "the cat",
-        Some(""), // matches Python default `negative_prompt = negative_prompt or ""`
+        &["the cat"],
+        Some(&[""]), // matches Python default `negative_prompt = negative_prompt or ""`
         1,
         16,
         &dev,
@@ -125,8 +125,8 @@ fn encode_prompt_num_videos_per_prompt_tiles_batch() {
     let out = encode_prompt(
         &mut tok,
         &enc,
-        "the cat",
-        Some(""),
+        &["the cat"],
+        Some(&[""]),
         3, // num_videos_per_prompt
         8,
         &dev,
@@ -152,6 +152,33 @@ fn encode_prompt_num_videos_per_prompt_tiles_batch() {
 }
 
 #[test]
+fn encode_prompt_handles_batched_prompts() {
+    let dev = Device::Cpu;
+    let mut tok = Umt5Tokenizer::from_inner(tiny_tokenizer());
+    let enc = tiny_encoder(&dev);
+
+    // B=2 prompts, with B=2 negatives.
+    let out = encode_prompt(
+        &mut tok,
+        &enc,
+        &["the cat sat", "a cat on the mat"],
+        Some(&["", "a"]),
+        1,
+        8,
+        &dev,
+        DType::F32,
+    )
+    .expect("encode_prompt batched");
+
+    assert_eq!(out.prompt_embeds.dims(), &[2, 1, 8, 8]);
+    assert_eq!(out.prompt_attention_mask.dims(), &[2, 8]);
+    let neg = out.negative_prompt_embeds.as_ref().unwrap();
+    let neg_mask = out.negative_prompt_attention_mask.as_ref().unwrap();
+    assert_eq!(neg.dims(), &[2, 1, 8, 8]);
+    assert_eq!(neg_mask.dims(), &[2, 8]);
+}
+
+#[test]
 fn encode_prompt_dtype_casts_embeds() {
     let dev = Device::Cpu;
     let mut tok = Umt5Tokenizer::from_inner(tiny_tokenizer());
@@ -160,7 +187,7 @@ fn encode_prompt_dtype_casts_embeds() {
     let out = encode_prompt(
         &mut tok,
         &enc,
-        "the cat",
+        &["the cat"],
         None,
         1,
         8,
