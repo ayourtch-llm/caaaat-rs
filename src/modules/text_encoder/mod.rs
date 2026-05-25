@@ -8,4 +8,5 @@
 //! across all layers).
 
 pub mod umt5_attention;
+pub mod umt5_block;
 pub mod umt5_blocks;

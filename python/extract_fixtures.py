@@ -2152,6 +2152,115 @@ def extract_text_encoder_relbias():
         )
 
 
+def extract_text_encoder_block():
+    """Single UMT5Block (encoder, is_decoder=False) with full
+    has_relative_attention_bias=True attention + gated-GELU FF."""
+    from transformers.models.umt5.configuration_umt5 import UMT5Config
+    from transformers.models.umt5.modeling_umt5 import UMT5Block
+
+    print("[text_encoder_block]")
+    cases = [
+        # (B, T, d_model, n_heads, d_kv, d_ff, num_buckets, max_distance, seed, mask?)
+        (1, 8, 32, 4, 8, 64, 32, 128, 500, False),
+        (2, 12, 48, 6, 8, 128, 32, 128, 501, True),
+        (1, 16, 64, 8, 8, 256, 32, 128, 502, True),
+    ]
+    for b, t, d_model, n_heads, d_kv, d_ff, num_buckets, max_distance, seed, use_mask in cases:
+        _set_seed(seed)
+        cfg = UMT5Config(
+            d_model=d_model,
+            d_kv=d_kv,
+            num_heads=n_heads,
+            d_ff=d_ff,
+            num_layers=1,
+            relative_attention_num_buckets=num_buckets,
+            relative_attention_max_distance=max_distance,
+            dropout_rate=0.0,
+            is_decoder=False,
+        )
+        block = UMT5Block(cfg, layer_idx=0)
+        block.eval()
+        # Randomize layer-norm weights (default = ones) so the affine path
+        # is exercised.
+        with torch.no_grad():
+            for ln_path in (
+                block.layer[0].layer_norm,
+                block.layer[-1].layer_norm,
+            ):
+                ln_path.weight.copy_(torch.randn_like(ln_path.weight))
+
+        hidden = torch.randn(b, t, d_model, dtype=torch.float32)
+        if use_mask:
+            pad_mask = torch.ones(b, t, dtype=torch.float32)
+            pad_mask[:, t // 2 :] = 0.0
+            additive = (1.0 - pad_mask)[:, None, None, :] * torch.finfo(torch.float32).min
+        else:
+            additive = None
+
+        with torch.no_grad():
+            (out,) = block(hidden, attention_mask=additive)
+
+        tensors = {
+            "in_hidden": hidden.contiguous(),
+            "out_hidden": out.float().contiguous(),
+            # layer.0 = LayerSelfAttention
+            "weight.layer.0.layer_norm.weight": block.layer[0]
+            .layer_norm.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.0.SelfAttention.q.weight": block.layer[0]
+            .SelfAttention.q.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.0.SelfAttention.k.weight": block.layer[0]
+            .SelfAttention.k.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.0.SelfAttention.v.weight": block.layer[0]
+            .SelfAttention.v.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.0.SelfAttention.o.weight": block.layer[0]
+            .SelfAttention.o.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.0.SelfAttention.relative_attention_bias.weight": block.layer[0]
+            .SelfAttention.relative_attention_bias.weight.detach()
+            .float()
+            .contiguous(),
+            # layer.1 = LayerFF
+            "weight.layer.1.layer_norm.weight": block.layer[-1]
+            .layer_norm.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.1.DenseReluDense.wi_0.weight": block.layer[-1]
+            .DenseReluDense.wi_0.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.1.DenseReluDense.wi_1.weight": block.layer[-1]
+            .DenseReluDense.wi_1.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.layer.1.DenseReluDense.wo.weight": block.layer[-1]
+            .DenseReluDense.wo.weight.detach()
+            .float()
+            .contiguous(),
+            "meta_b": _i64(b),
+            "meta_t": _i64(t),
+            "meta_d_model": _i64(d_model),
+            "meta_n_heads": _i64(n_heads),
+            "meta_d_kv": _i64(d_kv),
+            "meta_d_ff": _i64(d_ff),
+            "meta_num_buckets": _i64(num_buckets),
+            "meta_max_distance": _i64(max_distance),
+        }
+        if use_mask:
+            tensors["in_attn_mask"] = additive.float().contiguous()
+
+        tag = f"b{b}_t{t}_d{d_model}_h{n_heads}_kv{d_kv}_ff{d_ff}{'_m' if use_mask else ''}"
+        _save(f"text_encoder_block/{tag}", tensors)
+
+
 def extract_text_encoder_layer_norm():
     from transformers.models.umt5.modeling_umt5 import UMT5LayerNorm
 
@@ -2329,6 +2438,7 @@ LAYERS = {
     "text_encoder_self_attention": extract_text_encoder_self_attention,
     "text_encoder_layer_norm": extract_text_encoder_layer_norm,
     "text_encoder_layer_ff": extract_text_encoder_layer_ff,
+    "text_encoder_block": extract_text_encoder_block,
 }
 
 
