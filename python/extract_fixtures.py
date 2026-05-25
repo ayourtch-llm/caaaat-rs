@@ -726,6 +726,90 @@ def extract_dit() -> None:
     _save("dit/tiny", tensors)
 
 
+# ---------------------------------------------------------------------------
+# pipeline: end-to-end denoising loop trajectory
+# ---------------------------------------------------------------------------
+
+
+def extract_pipeline_loop() -> None:
+    _patch_attention_for_dense()
+    from longcat_video.modules.longcat_video_dit import LongCatVideoTransformer3DModel
+    from longcat_video.modules.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+
+    print("[pipeline_loop]")
+
+    # Tiny model + a 4-step denoising trajectory.
+    cfg = dict(
+        in_channels=4,
+        out_channels=4,
+        hidden_size=64,
+        depth=2,
+        num_heads=4,
+        caption_channels=32,
+        mlp_ratio=4,
+        adaln_tembed_dim=32,
+        frequency_embedding_size=64,
+        patch_size=(1, 2, 2),
+        cp_split_hw=(1, 1),
+        text_tokens_zero_pad=False,
+    )
+    _set_seed(7777)
+    model = LongCatVideoTransformer3DModel(**cfg).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn_like(p) * 0.02)
+
+    sch = FlowMatchEulerDiscreteScheduler(
+        num_train_timesteps=1000,
+        shift=7.0,
+        use_dynamic_shifting=False,
+        invert_sigmas=False,
+        time_shift_type="linear",
+    )
+    n_steps = 4
+    sch.set_timesteps(n_steps)
+
+    # Initial state: random noise + a fixed text embedding.
+    b, t_in, h_in, w_in, m = 1, 2, 8, 8, 6
+    latents = torch.randn(b, cfg["in_channels"], t_in, h_in, w_in, dtype=torch.float32)
+    enc = torch.randn(b, 1, m, cfg["caption_channels"], dtype=torch.float32)
+
+    # Run the loop, capture latents at each step boundary.
+    trajectory = [latents.clone()]
+    timesteps_used = []
+    with torch.no_grad():
+        for t in sch.timesteps:
+            t_batch = t.unsqueeze(0).expand(b).contiguous()
+            timesteps_used.append(t.clone())
+            noise_pred = model(latents, t_batch, enc)
+            latents = sch.step(noise_pred, t, latents, return_dict=False)[0]
+            trajectory.append(latents.clone())
+
+    # Stack trajectory along a new leading dim (n_steps+1, B, C, T, H, W).
+    traj = torch.stack(trajectory, dim=0)
+    ts = torch.stack(timesteps_used, dim=0).float()
+
+    tensors = _save_state_dict("model", model, {
+        "in_initial_latents": trajectory[0].clone(),
+        "in_encoder": enc,
+        "in_timesteps": ts,
+        "out_trajectory": traj.float(),
+        "meta_cfg": _i64(
+            cfg["in_channels"], cfg["out_channels"],
+            cfg["hidden_size"], cfg["depth"],
+            cfg["num_heads"], cfg["caption_channels"],
+            cfg["mlp_ratio"], cfg["adaln_tembed_dim"],
+            cfg["frequency_embedding_size"],
+            cfg["patch_size"][0], cfg["patch_size"][1], cfg["patch_size"][2],
+        ),
+        "meta_shape": _i64(b, t_in, h_in, w_in, m),
+        "meta_n_steps": _i64(n_steps),
+    })
+    _save("pipeline/loop_tiny", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -733,6 +817,7 @@ LAYERS = {
     "attention": extract_attention,
     "dit_block": extract_dit_block,
     "dit": extract_dit,
+    "pipeline_loop": extract_pipeline_loop,
 }
 
 
