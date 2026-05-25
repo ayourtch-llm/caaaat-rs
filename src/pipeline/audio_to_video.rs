@@ -48,6 +48,7 @@ use tracing::{debug, info_span};
 use crate::modules::avatar::dit::LongCatVideoAvatarTransformer3D;
 use crate::modules::scheduler::FlowMatchEulerDiscreteScheduler;
 use crate::modules::vae::encoder_decoder::AutoencoderKLWan;
+use crate::modules::vae::gaussian::{normalize_latents, DiagonalGaussianDistribution};
 use crate::pipeline::text_to_video::{
     decode_video, prepare_t2v_latents, t2v_sigmas_linspace, T2VConfig,
 };
@@ -242,6 +243,262 @@ pub fn denoise_at2v(
         let neg_noise = n_pred.neg()?;
 
         latents = scheduler.step(&neg_noise, t, &latents)?;
+    }
+    Ok(latents)
+}
+
+// ---------------------------------------------------------------------------
+// generate_ai2v: image + audio + text -> video. Differs from at2v by pinning
+// the first latent frame to the VAE-encoded reference image, zeroing that
+// frame's timestep slot during the DiT forward, and only stepping the
+// trailing portion in the scheduler. Mirrors
+// pipeline_longcat_video_avatar.py:870-1150.
+// ---------------------------------------------------------------------------
+
+/// End-to-end `generate_ai2v` (audio + image -> video).
+///
+/// `image_5d`: `(B, C=3, 1, H, W)` preprocessed (normalized to `[-1, 1]`,
+/// resized + cropped to the target H/W) — same shape the VAE encoder
+/// expects. The caller is responsible for image loading + normalization.
+///
+/// Other contracts are identical to [`generate_at2v_with_embeds`]:
+/// `audio_embs` is the windowed `(B, T_audio, 5, 5, audio_channel)`
+/// tensor; text embeddings come pre-encoded.
+///
+/// Caveat: this skips multitalk-mode CFG (no `ref_target_masks` path).
+/// Reasonable scope — the demo's at2v stage is the most common entry
+/// point and multitalk lands separately.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_ai2v_with_embeds(
+    dit: &LongCatVideoAvatarTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    image_5d: &Tensor,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_inference_steps: usize,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
+) -> Result<Tensor> {
+    let batch_size = prompt_embeds.dim(0)?;
+    if negative_prompt_embeds.dim(0)? != batch_size {
+        candle_core::bail!(
+            "negative_prompt_embeds batch ({}) must match prompt_embeds batch ({})",
+            negative_prompt_embeds.dim(0)?,
+            batch_size
+        );
+    }
+    if audio_embs.dim(0)? != batch_size {
+        candle_core::bail!(
+            "audio_embs batch ({}) must match prompt_embeds batch ({})",
+            audio_embs.dim(0)?,
+            batch_size
+        );
+    }
+    if image_5d.dim(0)? != batch_size {
+        candle_core::bail!(
+            "image_5d batch ({}) must match prompt_embeds batch ({})",
+            image_5d.dim(0)?,
+            batch_size
+        );
+    }
+    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+        candle_core::bail!(
+            "generate_ai2v_with_embeds: prompt_attention_mask / \
+             negative_prompt_attention_mask not yet threaded through \
+             LongCatVideoAvatarTransformer3D. Pass None for now."
+        );
+    }
+
+    // 1. VAE-encode the reference image to a (B, z_dim, 1, H_lat, W_lat)
+    //    conditioning latent. The encoder returns `(B, 2*z_dim, T_lat,
+    //    H_lat, W_lat)` (mean+logvar); use the deterministic mean to
+    //    avoid sampling noise on the conditioning frame (matches the
+    //    avatar pipeline's `image_latents = dist.mode()` style — the
+    //    Python actually calls `dist.sample()`, but for inference the
+    //    mode is the canonical choice and matches the deterministic
+    //    behaviour the upstream demo relies on without an RNG).
+    let img_cast = image_5d.to_dtype(vae_dtype)?;
+    let enc_out = vae.encode(&img_cast)?;
+    let dist = DiagonalGaussianDistribution::from_parameters(&enc_out)?;
+    let cond_latent_raw = dist.mode().clone();
+    // Normalize the conditioning latent to DiT's expected scale.
+    let cond_latent =
+        normalize_latents(&cond_latent_raw, &cfg.latents_mean, &cfg.latents_std)?
+            .to_dtype(DType::F32)?;
+    let (_, _, t_cond, _, _) = cond_latent.dims5()?;
+    if t_cond != 1 {
+        candle_core::bail!(
+            "ai2v: expected 1 conditioning latent frame from VAE.encode(image_5d), got {t_cond}"
+        );
+    }
+
+    // 2. Sample/use initial latents at full target length, then pin the
+    //    first latent frame to the conditioning latent.
+    let latents_init = match initial_latents {
+        Some(l) => l.clone(),
+        None => prepare_t2v_latents(
+            batch_size,
+            cfg.num_channels_latents,
+            height,
+            width,
+            num_frames,
+            cfg.vae_scale_temporal,
+            cfg.vae_scale_spatial,
+            device,
+        )?,
+    };
+    let (_, c_lat, n_t, h_lat, w_lat) = latents_init.dims5()?;
+    if c_lat != cfg.num_channels_latents {
+        candle_core::bail!(
+            "ai2v: initial_latents channel mismatch — got {c_lat}, expected {}",
+            cfg.num_channels_latents
+        );
+    }
+    if n_t < 2 {
+        candle_core::bail!(
+            "ai2v: need at least 2 latent frames (1 conditioning + 1+ noisy), got {n_t}"
+        );
+    }
+    let noise_tail = latents_init.narrow(2, 1, n_t - 1)?;
+    let latents = Tensor::cat(&[&cond_latent, &noise_tail], 2)?;
+    let _ = h_lat;
+    let _ = w_lat;
+
+    // 3. Doubled prompt + audio + unconditional pre-built tensors,
+    //    identical to at2v.
+    let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?
+        .to_dtype(dit_dtype)?;
+    let audio_embs_cat = Tensor::cat(&[audio_embs, audio_embs], 0)?.to_dtype(dit_dtype)?;
+    let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
+    let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
+
+    // 4. Scheduler timesteps.
+    let sigmas = t2v_sigmas_linspace(num_inference_steps);
+    scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+
+    let final_latents = denoise_ai2v(
+        dit,
+        scheduler,
+        &latents,
+        &prompt_embeds_cat,
+        &neg_prompt_embeds_dit,
+        &audio_embs_cat,
+        &audio_uncond,
+        text_guidance_scale,
+        audio_guidance_scale,
+        dit_dtype,
+        1, // num_cond_latents — single first-frame anchor for ai2v
+    )?;
+
+    decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std, vae_dtype)
+}
+
+/// Inner denoise loop for `generate_ai2v`: same dual-CFG shape as
+/// `denoise_at2v`, but:
+///   * Builds a `(2B, N_t)` per-frame timestep with the first
+///     `num_cond_latents` columns zeroed (the conditioning frames hold
+///     a fixed latent and shouldn't be denoised).
+///   * Splits the noise prediction at `num_cond_latents` and only
+///     scheduler-steps the trailing latents; the leading conditioning
+///     latents pass through untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_ai2v(
+    dit: &LongCatVideoAvatarTransformer3D,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    initial_latents: &Tensor,
+    prompt_embeds_cat: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    audio_embs_cat: &Tensor,
+    audio_uncond: &Tensor,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    dit_dtype: DType,
+    num_cond_latents: usize,
+) -> Result<Tensor> {
+    let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
+    let num_steps = timesteps_host.len();
+    let span = info_span!(
+        "denoise_ai2v",
+        num_steps,
+        text_guidance_scale,
+        audio_guidance_scale,
+        num_cond_latents,
+    );
+    let _enter = span.enter();
+
+    let b = initial_latents.dim(0)?;
+    let n_t = initial_latents.dim(2)?;
+    if num_cond_latents >= n_t {
+        candle_core::bail!(
+            "denoise_ai2v: num_cond_latents ({num_cond_latents}) must be < n_t ({n_t})"
+        );
+    }
+    if prompt_embeds_cat.dim(0)? != 2 * b
+        || audio_embs_cat.dim(0)? != 2 * b
+        || negative_prompt_embeds.dim(0)? != b
+        || audio_uncond.dim(0)? != b
+    {
+        candle_core::bail!(
+            "denoise_ai2v: batch dim contract broken (B={b}; cat-embeds need 2B, single-embeds need B)"
+        );
+    }
+
+    // Build the (n_t,) zero-cond mask once: 0 for j < num_cond_latents,
+    // 1 elsewhere. Used to construct rank-2 timesteps cheaply.
+    let zero_mask_host: Vec<f32> = (0..n_t)
+        .map(|j| if j < num_cond_latents { 0.0 } else { 1.0 })
+        .collect();
+    let zero_mask =
+        Tensor::from_vec(zero_mask_host, (1, n_t), initial_latents.device())?.to_dtype(dit_dtype)?;
+
+    let mut latents = initial_latents.clone();
+
+    for (i, &t) in timesteps_host.iter().enumerate() {
+        debug!(step = i, t = t, "denoise_ai2v step");
+
+        // First pass: doubled (uncond_text, cond) with audio conditioning.
+        let latent_2b = Tensor::cat(&[&latents, &latents], 0)?.to_dtype(dit_dtype)?;
+        // Per-frame timestep (2B, N_t), zeroed for the first num_cond_latents columns.
+        let t_per_frame_2b = (Tensor::ones((2 * b, n_t), dit_dtype, latents.device())? * t as f64)?;
+        let t_per_frame_2b = t_per_frame_2b.broadcast_mul(&zero_mask)?;
+        let noise_2b = dit.forward(&latent_2b, &t_per_frame_2b, prompt_embeds_cat, audio_embs_cat)?;
+        let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
+        let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
+
+        // Second pass: single fully-unconditional (neg prompt + zero audio).
+        let latent_b = latents.to_dtype(dit_dtype)?;
+        let t_per_frame_b = (Tensor::ones((b, n_t), dit_dtype, latents.device())? * t as f64)?;
+        let t_per_frame_b = t_per_frame_b.broadcast_mul(&zero_mask)?;
+        let n_uncond = dit
+            .forward(&latent_b, &t_per_frame_b, negative_prompt_embeds, audio_uncond)?
+            .to_dtype(DType::F32)?;
+
+        // Dual-CFG mix (identical to at2v).
+        let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
+        let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
+        let n_pred = ((n_uncond + text_term)? + audio_term)?;
+        let neg_noise = n_pred.neg()?;
+
+        // Scheduler step only on the trailing (non-conditioning) latents.
+        let neg_noise_tail = neg_noise.narrow(2, num_cond_latents, n_t - num_cond_latents)?;
+        let latents_tail = latents.narrow(2, num_cond_latents, n_t - num_cond_latents)?;
+        let new_tail = scheduler.step(&neg_noise_tail, t, &latents_tail)?;
+
+        // Reassemble: keep the conditioning frames, replace the rest.
+        let cond_head = latents.narrow(2, 0, num_cond_latents)?;
+        latents = Tensor::cat(&[&cond_head, &new_tail], 2)?;
     }
     Ok(latents)
 }
