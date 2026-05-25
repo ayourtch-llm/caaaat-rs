@@ -4,6 +4,7 @@ pub mod blocks;
 pub mod conv3d;
 pub mod dit;
 pub mod dit_block;
+pub mod lora;
 pub mod rope_3d;
 pub mod scheduler;
 pub mod text_encoder;
