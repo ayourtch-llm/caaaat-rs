@@ -48,7 +48,13 @@ fn dit_tiny() {
 
     let model = LongCatVideoTransformer3D::new(cfg, vb_from(&fix)).expect("DiT::new");
     let got = model
-        .forward(&fix["in_hidden"], &fix["in_timestep"], &fix["in_encoder"])
+        .forward(
+            &fix["in_hidden"],
+            &fix["in_timestep"],
+            &fix["in_encoder"],
+            None,
+            false,
+        )
         .expect("DiT forward");
 
     // 2 blocks × (self-attn + cross-attn + FFN), plus patchify and final

@@ -40,7 +40,13 @@ pub fn denoise(
         debug!(step = i, t = t, "DiT forward");
         // Upstream broadcasts the scalar timestep to a (B,) batch.
         let t_batch = Tensor::from_vec(vec![t; b], (b,), latents.device())?;
-        let noise_pred = model.forward(&latents, &t_batch, encoder_hidden_states)?;
+        let noise_pred = model.forward(
+            &latents,
+            &t_batch,
+            encoder_hidden_states,
+            None, // no encoder_attention_mask
+            false, // no text_tokens_zero_pad
+        )?;
         latents = scheduler.step(&noise_pred, t, &latents)?;
         trajectory.push(latents.clone());
     }
