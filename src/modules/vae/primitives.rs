@@ -133,7 +133,26 @@ impl WanCausalConv3d {
         })
     }
 
+    /// One-shot non-cached forward (also: cache_x=None path in Python).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_cache(x, None)
+    }
+
+    /// Forward with an optional `cache_x` — the previous chunk's last
+    /// `CACHE_T` (≤2) frames along the temporal axis. The python recipe is:
+    ///
+    /// ```python
+    /// padding = list(self._padding)
+    /// if cache_x is not None and self._padding[4] > 0:
+    ///     x = torch.cat([cache_x, x], dim=2)
+    ///     padding[4] -= cache_x.shape[2]
+    /// x = F.pad(x, padding)
+    /// return super().forward(x)
+    /// ```
+    ///
+    /// i.e. concat cache before input, then reduce the left temporal
+    /// padding by how much real context the cache contributed.
+    pub fn forward_with_cache(&self, x: &Tensor, cache_x: Option<&Tensor>) -> Result<Tensor> {
         let mut y = x.clone();
         if self.pad_w > 0 {
             y = y.pad_with_zeros(4, self.pad_w, self.pad_w)?;
@@ -141,8 +160,27 @@ impl WanCausalConv3d {
         if self.pad_h > 0 {
             y = y.pad_with_zeros(3, self.pad_h, self.pad_h)?;
         }
-        if self.pad_t_left > 0 {
-            y = y.pad_with_zeros(2, self.pad_t_left, 0)?;
+        let mut t_left = self.pad_t_left;
+        if t_left > 0 {
+            if let Some(c) = cache_x {
+                let cache_t = c.dim(2)?;
+                // Pad H/W on the cache too so it concats cleanly with the
+                // already-padded y. Python doesn't do this explicitly
+                // because the cache *was* the prior frame's input — i.e.
+                // unpadded along H/W — and gets the same F.pad treatment.
+                let mut c_padded = c.clone();
+                if self.pad_w > 0 {
+                    c_padded = c_padded.pad_with_zeros(4, self.pad_w, self.pad_w)?;
+                }
+                if self.pad_h > 0 {
+                    c_padded = c_padded.pad_with_zeros(3, self.pad_h, self.pad_h)?;
+                }
+                y = Tensor::cat(&[&c_padded, &y], 2)?;
+                t_left = t_left.saturating_sub(cache_t);
+            }
+            if t_left > 0 {
+                y = y.pad_with_zeros(2, t_left, 0)?;
+            }
         }
         self.conv.forward(&y)
     }

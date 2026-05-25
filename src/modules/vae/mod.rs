@@ -9,7 +9,20 @@
 //! convolutions.
 //!
 //! The port is layered:
-//!   - `primitives`: leaf modules with no internal VAE dependencies
+//!   - `feat_cache`: stateful temporal cache (Python's `feat_cache` list)
+//!   - `primitives`: leaf modules
 //!   - (more to come)
+//!
+//! ## Why the cache exists
+//!
+//! Real inference in upstream is **chunked**: the decoder processes one
+//! latent frame at a time, with each `WanCausalConv3d` / `WanResample`
+//! storing its last `CACHE_T=2` input frames so the next chunk's
+//! temporal convolution gets the right left-side context. The non-
+//! cached "full video at once" path silently skips temporal upsampling
+//! in `WanResample::upsample3d`, so the cache is **mandatory** for the
+//! decoder to produce the correct number of output frames.
 
+pub mod blocks;
+pub mod feat_cache;
 pub mod primitives;

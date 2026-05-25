@@ -1047,6 +1047,131 @@ def extract_vae_primitives() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Wan VAE blocks: WanResidualBlock, WanAttentionBlock, WanResample
+# ---------------------------------------------------------------------------
+
+
+def extract_vae_blocks() -> None:
+    from longcat_video.modules.autoencoder_kl_wan import (
+        WanResidualBlock, WanAttentionBlock, WanResample,
+    )
+
+    print("[vae_blocks]")
+
+    # --- WanResidualBlock ---
+    # Includes shortcut-Conv3d case (in != out) and Identity-shortcut (in == out).
+    cases_res = [
+        # (in_dim, out_dim, B, T, H, W)
+        (8, 8, 1, 4, 6, 6),    # Identity shortcut
+        (8, 16, 1, 3, 4, 4),   # Conv3d shortcut
+    ]
+    for in_d, out_d, b, t, h, w in cases_res:
+        _set_seed(in_d + out_d + b + t + h + w)
+        res = WanResidualBlock(in_d, out_d).eval()
+        with torch.no_grad():
+            for p in res.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(b, in_d, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = res(x)  # feat_cache=None default
+        _save(
+            f"vae_blocks/residual_i{in_d}_o{out_d}_b{b}_t{t}_y{h}_x{w}",
+            _save_state_dict(
+                "res", res,
+                {
+                    "in_x": x, "out_y": y.float(),
+                    "meta_in_out": _i64(in_d, out_d),
+                },
+            ),
+        )
+
+    # --- WanAttentionBlock --- (channel-first single-head spatial-only attn)
+    for dim, b, t, h, w in [(8, 1, 2, 5, 5), (16, 2, 1, 4, 4)]:
+        _set_seed(dim + b + t + h + w)
+        att = WanAttentionBlock(dim).eval()
+        with torch.no_grad():
+            for p in att.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(b, dim, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = att(x)
+        _save(
+            f"vae_blocks/attention_d{dim}_b{b}_t{t}_y{h}_x{w}",
+            _save_state_dict(
+                "att", att,
+                {
+                    "in_x": x, "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                },
+            ),
+        )
+
+    # --- WanResample 2D modes (no temporal cache needed) ---
+    for mode_name, mode, in_t, in_h, in_w, dim in [
+        ("upsample2d", "upsample2d", 2, 4, 4, 8),
+        ("downsample2d", "downsample2d", 2, 8, 8, 8),
+    ]:
+        _set_seed(hash(mode_name) & 0xffff)
+        rs = WanResample(dim=dim, mode=mode).eval()
+        with torch.no_grad():
+            for p in rs.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(1, dim, in_t, in_h, in_w, dtype=torch.float32)
+        with torch.no_grad():
+            y = rs(x)  # feat_cache=None
+        _save(
+            f"vae_blocks/resample_{mode_name}_d{dim}",
+            _save_state_dict(
+                "rs", rs,
+                {
+                    "in_x": x, "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                    "meta_shape": _i64(1, dim, in_t, in_h, in_w),
+                },
+            ),
+        )
+
+    # --- WanResample 3D modes (chunked sequential calls + feat_cache) ---
+    # Reproduce the encoder/decoder per-chunk pattern: first call is a single
+    # frame, subsequent calls are 4-frame chunks. (1-frame chunks would
+    # underrun downsample3d's time_conv whose kernel=3/stride=2.)
+    chunk_sizes = [1, 4, 4]
+    n_chunks = len(chunk_sizes)
+    for mode_name, mode, dim in [("upsample3d", "upsample3d", 8), ("downsample3d", "downsample3d", 8)]:
+        _set_seed(hash((mode_name, dim)) & 0xffff)
+        rs = WanResample(dim=dim, mode=mode).eval()
+        with torch.no_grad():
+            for p in rs.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        n_slots = sum(1 for m in rs.modules() if m.__class__.__name__ == "WanCausalConv3d")
+        feat_cache = [None] * n_slots
+
+        # Use a fixed spatial size per chunk so outputs are easy to read in Rust.
+        h, w = 4, 4
+        inputs = []
+        outputs = []
+        for chunk_size in chunk_sizes:
+            feat_idx = [0]
+            x = torch.randn(1, dim, chunk_size, h, w, dtype=torch.float32)
+            inputs.append(x.clone())
+            with torch.no_grad():
+                y = rs(x, feat_cache=feat_cache, feat_idx=feat_idx)
+            outputs.append(y.float().clone())
+
+        tensors = _save_state_dict("rs", rs, {
+            "meta_dim": _i64(dim),
+            "meta_n_chunks": _i64(n_chunks),
+            "meta_n_slots": _i64(n_slots),
+            "meta_chunk_sizes": _i64(*chunk_sizes),
+        })
+        # Pack per-chunk i/o as named tensors since chunk T varies.
+        for i, (xc, yc) in enumerate(zip(inputs, outputs)):
+            tensors[f"in_chunk{i}"] = xc.contiguous()
+            tensors[f"out_chunk{i}"] = yc.contiguous()
+        _save(f"vae_blocks/resample_{mode_name}_d{dim}_chunks", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -1058,6 +1183,7 @@ LAYERS = {
     "pipeline_cfg": extract_pipeline_cfg,
     "conv3d": extract_conv3d,
     "vae_primitives": extract_vae_primitives,
+    "vae_blocks": extract_vae_blocks,
 }
 
 
