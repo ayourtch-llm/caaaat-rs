@@ -2152,6 +2152,54 @@ def extract_text_encoder_relbias():
         )
 
 
+def extract_pipeline_helpers():
+    """Pure helpers from pipeline_longcat_video.py:
+      - optimized_scale (CFG-Zero per-batch scalar)
+      - get_timesteps_sigmas(use_distill=False) (linspace)"""
+    import importlib
+    print("[pipeline_helpers]")
+
+    # optimized_scale parity (5D latent shape like the real pipeline).
+    cases = [
+        # (B, C, T, H, W, seed)
+        (1, 4, 2, 8, 8, 700),
+        (2, 4, 2, 8, 8, 701),
+        (3, 16, 3, 4, 4, 702),
+    ]
+    for b, c, t, h, w, seed in cases:
+        _set_seed(seed)
+        pos = torch.randn(b, c, t, h, w, dtype=torch.float32)
+        neg = torch.randn(b, c, t, h, w, dtype=torch.float32)
+        # Reproduce the upstream calc directly to avoid pulling the whole
+        # pipeline module (it has heavy diffusers deps).
+        pos_flat = pos.reshape(b, -1)
+        neg_flat = neg.reshape(b, -1)
+        dot = (pos_flat * neg_flat).sum(dim=1)
+        sq = (neg_flat ** 2).sum(dim=1) + 1e-8
+        st_star = dot / sq  # (B,)
+        _save(
+            f"pipeline_helpers/optimized_scale_b{b}_c{c}_t{t}_h{h}_w{w}",
+            {
+                "in_positive": pos.contiguous(),
+                "in_negative": neg.contiguous(),
+                "out_st_star": st_star.float().contiguous(),
+                "meta_b": _i64(b),
+            },
+        )
+
+    # t2v_sigmas_linspace parity: use_distill=False is just
+    # torch.linspace(1, 0.001, steps).
+    for steps in [1, 4, 50]:
+        sigmas = torch.linspace(1.0, 0.001, steps).to(torch.float32)
+        _save(
+            f"pipeline_helpers/t2v_sigmas_n{steps}",
+            {
+                "out_sigmas": sigmas.contiguous(),
+                "meta_steps": _i64(steps),
+            },
+        )
+
+
 def extract_text_encoder_stack():
     """End-to-end UMT5 encoder: embed_tokens + N blocks + final_layer_norm.
 
@@ -2522,6 +2570,7 @@ LAYERS = {
     "text_encoder_layer_ff": extract_text_encoder_layer_ff,
     "text_encoder_block": extract_text_encoder_block,
     "text_encoder_stack": extract_text_encoder_stack,
+    "pipeline_helpers": extract_pipeline_helpers,
 }
 
 

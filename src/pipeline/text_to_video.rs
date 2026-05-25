@@ -9,11 +9,107 @@
 //! sit *around* this loop without changing its math, so getting this
 //! right first is the right shape.
 
-use candle_core::{DType, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 use tracing::{debug, info_span};
 
 use crate::modules::dit::LongCatVideoTransformer3D;
 use crate::modules::scheduler::FlowMatchEulerDiscreteScheduler;
+
+/// Latent tensor shape for a t2v request.
+///
+/// Mirrors `LongCatVideoPipeline.prepare_latents`:
+///   num_latent_frames = (num_frames - 1) // vae_scale_temporal + 1
+///   shape = (B, C, num_latent_frames, H // vae_scale_spatial, W // vae_scale_spatial)
+///
+/// Returns the 5-tuple of dims. Pure function; callers turn it into a
+/// `Tensor::randn` themselves.
+pub fn latent_shape(
+    batch_size: usize,
+    num_channels_latents: usize,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    vae_scale_temporal: usize,
+    vae_scale_spatial: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let num_latent_frames = (num_frames - 1) / vae_scale_temporal + 1;
+    let h = height / vae_scale_spatial;
+    let w = width / vae_scale_spatial;
+    (batch_size, num_channels_latents, num_latent_frames, h, w)
+}
+
+/// Sigma schedule for non-distill t2v inference. Matches
+/// `LongCatVideoPipeline.get_timesteps_sigmas` for `use_distill=False`:
+///
+///   sigmas = torch.linspace(1, 0.001, sampling_steps)
+///
+/// Caller passes these to `scheduler.set_timesteps(steps, Some(&sigmas), ..)`.
+pub fn t2v_sigmas_linspace(num_inference_steps: usize) -> Vec<f32> {
+    if num_inference_steps == 0 {
+        return Vec::new();
+    }
+    if num_inference_steps == 1 {
+        return vec![1.0];
+    }
+    let n = num_inference_steps;
+    let step = (0.001 - 1.0) / (n - 1) as f32;
+    (0..n).map(|i| 1.0 + step * i as f32).collect()
+}
+
+/// Prepare the initial random latents for t2v. Uses candle's device RNG;
+/// for deterministic noise, call `device.set_seed(seed)` before this.
+///
+/// Returns an fp32 tensor of shape
+/// `(batch_size, num_channels_latents, num_latent_frames, H/S, W/S)`.
+pub fn prepare_t2v_latents(
+    batch_size: usize,
+    num_channels_latents: usize,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    vae_scale_temporal: usize,
+    vae_scale_spatial: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let shape = latent_shape(
+        batch_size,
+        num_channels_latents,
+        height,
+        width,
+        num_frames,
+        vae_scale_temporal,
+        vae_scale_spatial,
+    );
+    Tensor::randn(0.0_f32, 1.0_f32, shape, device)
+}
+
+/// `optimized_scale` from the CFG-Zero paper (used by the production
+/// t2v inner loop in `pipeline_longcat_video.py`):
+///
+///   st_star = (positive · negative) / (||negative||² + 1e-8)
+///
+/// per-batch (i.e. reduces over all non-batch dims). Returns a `(B,)`
+/// fp32 tensor that the caller reshapes for broadcasting against the
+/// 5D latent.
+///
+/// Inputs may be any shape `(B, ...)`; only the batch dim is preserved.
+pub fn optimized_scale(positive: &Tensor, negative: &Tensor) -> Result<Tensor> {
+    let b = positive.dim(0)?;
+    if negative.dim(0)? != b {
+        candle_core::bail!(
+            "optimized_scale: batch dim mismatch positive={} negative={}",
+            b,
+            negative.dim(0)?
+        );
+    }
+    let pos = positive.reshape((b, ()))?.to_dtype(DType::F32)?;
+    let neg = negative.reshape((b, ()))?.to_dtype(DType::F32)?;
+    let dot = pos.mul(&neg)?.sum_keepdim(1)?;
+    let sq = neg.sqr()?.sum_keepdim(1)?;
+    let eps = Tensor::new(&[1e-8_f32], dot.device())?;
+    let denom = sq.broadcast_add(&eps)?;
+    dot.div(&denom)?.squeeze(1)
+}
 
 /// One denoising trajectory from `latents` → final-step latents, recording
 /// the intermediate states between each scheduler step.
