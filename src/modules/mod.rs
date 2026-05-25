@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod avatar;
 pub mod blocks;
 pub mod conv3d;
 pub mod dit;

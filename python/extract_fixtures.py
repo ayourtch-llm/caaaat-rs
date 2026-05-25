@@ -1438,6 +1438,38 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_rope_1d():
+    from longcat_video.modules.avatar.rope_3d import RotaryPositionalEmbedding1D
+
+    print("[avatar_rope_1d]")
+    # Cover the head_dims SingleStreamAttention will actually see in the
+    # avatar checkpoint (hidden_size=4096, num_heads=32 → head_dim=128) plus
+    # a smaller case for cheap sanity-checking.
+    cases = [
+        # (head_dim, B, n_heads, seq_len)
+        (32, 1, 2, 6),
+        (64, 2, 4, 10),
+        (128, 1, 8, 8),
+    ]
+    for head_dim, b, n_heads, seq in cases:
+        _set_seed(head_dim * 1000 + b * 100 + n_heads * 10 + seq)
+        rope = RotaryPositionalEmbedding1D(head_dim=head_dim)
+        x = torch.randn(b, n_heads, seq, head_dim, dtype=torch.float32)
+        # Use floating-point positions to match the use-site
+        # (normalized_pos / per_frame can be fractional in multitalk).
+        pos = torch.randn(seq, dtype=torch.float32) * 5.0
+        y = rope(x, pos)
+        _save(
+            f"avatar_rope_1d/forward_d{head_dim}_b{b}_h{n_heads}_s{seq}",
+            {
+                "in_x": x,
+                "in_pos": pos,
+                "out_y": y.float(),
+                "meta_head_dim": _i64(head_dim),
+            },
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -1453,6 +1485,7 @@ LAYERS = {
     "vae_structural": extract_vae_structural,
     "vae_pipeline": extract_vae_encoder_decoder,
     "autoencoder": extract_autoencoder,
+    "avatar_rope_1d": extract_avatar_rope_1d,
 }
 
 
