@@ -1387,6 +1387,57 @@ def extract_vae_encoder_decoder() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# AutoencoderKLWan end-to-end (patchify + encode + decode + clamp)
+# ---------------------------------------------------------------------------
+
+
+def extract_autoencoder():
+    from longcat_video.modules.autoencoder_kl_wan import AutoencoderKLWan
+
+    print("[autoencoder]")
+    for is_residual in [False]:
+        suffix = "residual" if is_residual else "vanilla"
+        _set_seed(31415 + int(is_residual))
+        vae = AutoencoderKLWan(
+            base_dim=16, decoder_base_dim=16,
+            z_dim=4,
+            dim_mult=[1, 2, 2],
+            num_res_blocks=1,
+            attn_scales=[],
+            temperal_downsample=[True, False],
+            dropout=0.0,
+            in_channels=3,
+            out_channels=3,
+            patch_size=None,  # patchify disabled for simplicity
+            is_residual=is_residual,
+        ).eval()
+        with torch.no_grad():
+            for p in vae.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        # Encode-then-decode roundtrip on a small video.
+        x = torch.randn(1, 3, 5, 8, 8, dtype=torch.float32)
+        with torch.no_grad():
+            posterior = vae._encode(x)
+            # posterior shape: (B, 2*z_dim, T_lat, H_lat, W_lat).
+            # We capture both the posterior tensor and a decode of a known z.
+            # Take the mean half (first z_dim channels) as a deterministic
+            # latent to decode.
+            # Detach + clone so the safetensors writer doesn't see it
+            # sharing storage with `out_posterior`.
+            z = posterior[:, :vae.z_dim].detach().clone().contiguous()
+            recon = vae._decode(z).sample
+        tensors = _save_state_dict("vae", vae, {
+            "in_x": x,
+            "out_posterior": posterior.float(),
+            "in_z": z.float(),
+            "out_recon": recon.float(),
+            "meta_z_dim": _i64(vae.z_dim),
+            "meta_is_residual": _i64(int(is_residual)),
+        })
+        _save(f"autoencoder/roundtrip_{suffix}", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -1401,6 +1452,7 @@ LAYERS = {
     "vae_blocks": extract_vae_blocks,
     "vae_structural": extract_vae_structural,
     "vae_pipeline": extract_vae_encoder_decoder,
+    "autoencoder": extract_autoencoder,
 }
 
 

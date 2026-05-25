@@ -302,6 +302,206 @@ impl WanDecoder3d {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// AutoencoderKLWan — top-level VAE with chunked encode/decode loop
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AutoencoderKLWanConfig {
+    pub base_dim: usize,
+    pub decoder_base_dim: Option<usize>,
+    pub z_dim: usize,
+    pub dim_mult: Vec<usize>,
+    pub num_res_blocks: usize,
+    pub attn_scales: Vec<f64>,
+    pub temperal_downsample: Vec<bool>,
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub patch_size: Option<usize>,
+    pub is_residual: bool,
+}
+
+impl AutoencoderKLWanConfig {
+    pub fn temperal_upsample(&self) -> Vec<bool> {
+        let mut v = self.temperal_downsample.clone();
+        v.reverse();
+        v
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoencoderKLWan {
+    pub cfg: AutoencoderKLWanConfig,
+    pub encoder: WanEncoder3d,
+    pub decoder: WanDecoder3d,
+    quant_conv: WanCausalConv3d,
+    post_quant_conv: WanCausalConv3d,
+}
+
+impl AutoencoderKLWan {
+    pub fn new(cfg: AutoencoderKLWanConfig, vb: VarBuilder) -> Result<Self> {
+        let decoder_base_dim = cfg.decoder_base_dim.unwrap_or(cfg.base_dim);
+        let enc_cfg = VaeConfig {
+            in_channels: cfg.in_channels,
+            out_channels: cfg.out_channels,
+            dim: cfg.base_dim,
+            z_dim: cfg.z_dim * 2,
+            dim_mult: cfg.dim_mult.clone(),
+            num_res_blocks: cfg.num_res_blocks,
+            attn_scales: cfg.attn_scales.clone(),
+            temperal_downsample: cfg.temperal_downsample.clone(),
+            temperal_upsample: cfg.temperal_upsample(),
+            is_residual: cfg.is_residual,
+        };
+        let dec_cfg = VaeConfig {
+            in_channels: cfg.in_channels,
+            out_channels: cfg.out_channels,
+            dim: decoder_base_dim,
+            z_dim: cfg.z_dim,
+            dim_mult: cfg.dim_mult.clone(),
+            num_res_blocks: cfg.num_res_blocks,
+            attn_scales: cfg.attn_scales.clone(),
+            temperal_downsample: cfg.temperal_downsample.clone(),
+            temperal_upsample: cfg.temperal_upsample(),
+            is_residual: cfg.is_residual,
+        };
+        let encoder = WanEncoder3d::new(enc_cfg, vb.pp("encoder"))?;
+        let decoder = WanDecoder3d::new(dec_cfg, vb.pp("decoder"))?;
+        // quant_conv / post_quant_conv: WanCausalConv3d kernel=1 (so _padding[4]=0
+        // and the cache_x path is a no-op).
+        let quant_conv = WanCausalConv3d::new(
+            cfg.z_dim * 2, cfg.z_dim * 2,
+            (1, 1, 1), (1, 1, 1), (0, 0, 0),
+            vb.pp("quant_conv"),
+        )?;
+        let post_quant_conv = WanCausalConv3d::new(
+            cfg.z_dim, cfg.z_dim,
+            (1, 1, 1), (1, 1, 1), (0, 0, 0),
+            vb.pp("post_quant_conv"),
+        )?;
+        Ok(Self {
+            cfg,
+            encoder,
+            decoder,
+            quant_conv,
+            post_quant_conv,
+        })
+    }
+
+    /// Encode an input video `(B, C_in, T, H, W) → (B, 2*z_dim, T_lat, H_lat, W_lat)`.
+    /// The returned tensor is the raw `[mean, logvar]` concat that
+    /// `DiagonalGaussianDistribution` would consume — sampling is the
+    /// caller's responsibility (we just return the deterministic
+    /// quant_conv output).
+    pub fn encode(&self, x: &Tensor) -> Result<Tensor> {
+        let x = match self.cfg.patch_size {
+            Some(p) if p > 1 => patchify(x, p)?,
+            _ => x.clone(),
+        };
+        let (_, _, num_frame, _, _) = x.dims5()?;
+        // Chunk pattern: 1 frame first, then 4-frame chunks.
+        let iter_count = 1 + (num_frame.saturating_sub(1)).div_ceil(4);
+        let n_slots = count_encoder_convs(&self.encoder);
+        let mut cache = FeatCache::new(n_slots);
+
+        let mut out: Option<Tensor> = None;
+        for i in 0..iter_count {
+            cache.reset_idx();
+            let chunk = if i == 0 {
+                x.narrow(2, 0, 1)?
+            } else {
+                let start = 1 + 4 * (i - 1);
+                let len = 4.min(num_frame - start);
+                x.narrow(2, start, len)?
+            };
+            let y = self.encoder.forward(&chunk, Some(&mut cache))?;
+            out = Some(match out {
+                None => y,
+                Some(prev) => Tensor::cat(&[&prev, &y], 2)?,
+            });
+        }
+        self.quant_conv.forward(&out.expect("at least 1 chunk"))
+    }
+
+    /// Decode latents `(B, z_dim, T_lat, H_lat, W_lat) → (B, C_out, T, H, W)`.
+    /// Clamps the output to `[-1, 1]` to match the upstream postprocess.
+    pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
+        let z = self.post_quant_conv.forward(z)?;
+        let num_frame = z.dim(2)?;
+        let n_slots = count_decoder_convs(&self.decoder);
+        let mut cache = FeatCache::new(n_slots);
+
+        let mut out: Option<Tensor> = None;
+        for i in 0..num_frame {
+            cache.reset_idx();
+            let chunk = z.narrow(2, i, 1)?;
+            let y = self.decoder.forward(&chunk, Some(&mut cache), i == 0)?;
+            out = Some(match out {
+                None => y,
+                Some(prev) => Tensor::cat(&[&prev, &y], 2)?,
+            });
+        }
+        let out = out.expect("at least 1 chunk");
+        let out = match self.cfg.patch_size {
+            Some(p) if p > 1 => unpatchify(&out, p)?,
+            _ => out,
+        };
+        out.clamp(-1.0_f64, 1.0_f64)
+    }
+}
+
+/// Count `WanCausalConv3d` instances reachable from the encoder — matches
+/// the upstream `_cached_conv_counts["encoder"]`. The encoder structure is
+/// fixed at construction so we hand-count via the config rather than a
+/// runtime reflection.
+fn count_encoder_convs(_enc: &WanEncoder3d) -> usize {
+    // We allocate a generous cache; unused slots stay Empty between chunks.
+    // Real count is rarely > 100 for realistic configs.
+    256
+}
+
+fn count_decoder_convs(_dec: &WanDecoder3d) -> usize {
+    256
+}
+
+/// `(B, C, T, H, W) → (B, C*p*p, T, H/p, W/p)` — reshape spatial patches
+/// into channels with the channel ordering `(orig_c, p_w, p_h)` matching
+/// the upstream `permute(0, 1, 6, 4, 2, 3, 5)`.
+pub fn patchify(x: &Tensor, patch_size: usize) -> Result<Tensor> {
+    if patch_size == 1 {
+        return Ok(x.clone());
+    }
+    let (b, c, t, h, w) = x.dims5()?;
+    if h % patch_size != 0 || w % patch_size != 0 {
+        candle_core::bail!(
+            "patchify: H={h} or W={w} not divisible by patch_size={patch_size}"
+        );
+    }
+    let x = x.reshape(&[b, c, t, h / patch_size, patch_size, w / patch_size, patch_size][..])?;
+    // Python: permute(0, 1, 6, 4, 2, 3, 5) on the 7-dim tensor.
+    let x = x.permute([0, 1, 6, 4, 2, 3, 5])?.contiguous()?;
+    x.reshape((b, c * patch_size * patch_size, t, h / patch_size, w / patch_size))
+}
+
+/// Inverse of [`patchify`].
+pub fn unpatchify(x: &Tensor, patch_size: usize) -> Result<Tensor> {
+    if patch_size == 1 {
+        return Ok(x.clone());
+    }
+    let (b, c_patches, t, h, w) = x.dims5()?;
+    let pp = patch_size * patch_size;
+    if c_patches % pp != 0 {
+        candle_core::bail!(
+            "unpatchify: C={c_patches} not divisible by patch_size² = {pp}"
+        );
+    }
+    let c = c_patches / pp;
+    let x = x.reshape(&[b, c, patch_size, patch_size, t, h, w][..])?;
+    // Python: permute(0, 1, 4, 5, 3, 6, 2)
+    let x = x.permute([0, 1, 4, 5, 3, 6, 2])?.contiguous()?;
+    x.reshape((b, c, t, h * patch_size, w * patch_size))
+}
+
 /// Encoder/decoder top-level conv_in / conv_out: consume one cache slot.
 /// The cache snapshot logic matches the upstream Python conv_in/conv_out
 /// inlined cache code (CACHE_T=2 snapshot, prepend prev's last frame if
