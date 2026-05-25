@@ -323,12 +323,10 @@ pub fn generate_ai2v_with_embeds(
 
     // 1. VAE-encode the reference image to a (B, z_dim, 1, H_lat, W_lat)
     //    conditioning latent. The encoder returns `(B, 2*z_dim, T_lat,
-    //    H_lat, W_lat)` (mean+logvar); use the deterministic mean to
-    //    avoid sampling noise on the conditioning frame (matches the
-    //    avatar pipeline's `image_latents = dist.mode()` style — the
-    //    Python actually calls `dist.sample()`, but for inference the
-    //    mode is the canonical choice and matches the deterministic
-    //    behaviour the upstream demo relies on without an RNG).
+    //    H_lat, W_lat)` (mean+logvar); take the deterministic mode —
+    //    upstream `pipeline_longcat_video_avatar.py:336` calls
+    //    `retrieve_latents(..., sample_mode="argmax")` (= dist.mode()),
+    //    NOT sample(). Codex review #bf280ea.
     let img_cast = image_5d.to_dtype(vae_dtype)?;
     let enc_out = vae.encode(&img_cast)?;
     let dist = DiagonalGaussianDistribution::from_parameters(&enc_out)?;
@@ -337,7 +335,7 @@ pub fn generate_ai2v_with_embeds(
     let cond_latent =
         normalize_latents(&cond_latent_raw, &cfg.latents_mean, &cfg.latents_std)?
             .to_dtype(DType::F32)?;
-    let (_, _, t_cond, _, _) = cond_latent.dims5()?;
+    let (cb, cc, t_cond, ch, cw) = cond_latent.dims5()?;
     if t_cond != 1 {
         candle_core::bail!(
             "ai2v: expected 1 conditioning latent frame from VAE.encode(image_5d), got {t_cond}"
@@ -359,7 +357,7 @@ pub fn generate_ai2v_with_embeds(
             device,
         )?,
     };
-    let (_, c_lat, n_t, h_lat, w_lat) = latents_init.dims5()?;
+    let (b_lat, c_lat, n_t, h_lat, w_lat) = latents_init.dims5()?;
     if c_lat != cfg.num_channels_latents {
         candle_core::bail!(
             "ai2v: initial_latents channel mismatch — got {c_lat}, expected {}",
@@ -371,10 +369,21 @@ pub fn generate_ai2v_with_embeds(
             "ai2v: need at least 2 latent frames (1 conditioning + 1+ noisy), got {n_t}"
         );
     }
+    // The cond_latent (from VAE.encode of the reference image) and the
+    // initial noise tensor must align on (B, C, H_lat, W_lat) before we
+    // can cat them along the time axis. Failing here is much clearer
+    // than the downstream cat error if e.g. image_5d batch != B or the
+    // image VAE-encoded to a different spatial size than expected.
+    if (cb, cc, ch, cw) != (b_lat, c_lat, h_lat, w_lat) {
+        candle_core::bail!(
+            "ai2v: cond_latent shape ({cb},{cc},{ch},{cw}) doesn't match \
+             initial_latents non-time dims ({b_lat},{c_lat},{h_lat},{w_lat}). \
+             Check that image_5d's batch + spatial dims line up with the \
+             prompt_embeds batch and the (height, width) args."
+        );
+    }
     let noise_tail = latents_init.narrow(2, 1, n_t - 1)?;
     let latents = Tensor::cat(&[&cond_latent, &noise_tail], 2)?;
-    let _ = h_lat;
-    let _ = w_lat;
 
     // 3. Doubled prompt + audio + unconditional pre-built tensors,
     //    identical to at2v.
