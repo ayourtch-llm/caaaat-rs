@@ -226,9 +226,152 @@ def extract_scheduler() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# blocks (RMSNorm_FP32, FeedForwardSwiGLU, LayerNorm_FP32, modulate_fp32)
+# ---------------------------------------------------------------------------
+
+
+def _save_state_dict(prefix: str, module: torch.nn.Module, extra: dict) -> dict:
+    """Pack a module's parameters under `weight.<name>` keys alongside extras."""
+    out = dict(extra)
+    for name, p in module.state_dict().items():
+        out[f"weight.{name}"] = p.detach().float().contiguous()
+    return out
+
+
+def extract_blocks() -> None:
+    from longcat_video.modules.blocks import (
+        RMSNorm_FP32,
+        FeedForwardSwiGLU,
+        LayerNorm_FP32,
+        modulate_fp32,
+        TimestepEmbedder,
+    )
+
+    print("[blocks]")
+
+    # RMSNorm_FP32 — weight is initialized to ones; override with a random
+    # weight so the test exercises the weight multiplication, not just an
+    # identity scale.
+    for dim, batch_shape in [(64, (2, 4)), (128, (1, 8, 16))]:
+        _set_seed(dim)
+        norm = RMSNorm_FP32(dim=dim, eps=1e-6).eval()
+        with torch.no_grad():
+            norm.weight.copy_(torch.randn(dim))
+        x = torch.randn(*batch_shape, dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = norm(x)
+        _save(
+            f"blocks/rmsnorm_d{dim}_{'x'.join(str(s) for s in batch_shape)}",
+            _save_state_dict(
+                "norm",
+                norm,
+                {"in_x": x, "out_y": y.float(), "meta_dim": _i64(dim)},
+            ),
+        )
+
+    # FeedForwardSwiGLU — three linears, no bias. Pick dims matching the
+    # actual hidden-dim rounding so the Rust port reproduces the same shape.
+    for dim, hidden in [(64, 128), (256, 768)]:
+        _set_seed(dim ^ hidden)
+        ffn = FeedForwardSwiGLU(dim=dim, hidden_dim=hidden).eval()
+        with torch.no_grad():
+            for p in ffn.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(2, 7, dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = ffn(x)
+        _save(
+            f"blocks/swiglu_d{dim}_h{hidden}",
+            _save_state_dict(
+                "ffn",
+                ffn,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                    "meta_hidden_dim": _i64(ffn.hidden_dim),
+                },
+            ),
+        )
+
+    # LayerNorm_FP32 — with affine (weight + bias) and without.
+    for dim, affine in [(64, True), (96, False)]:
+        _set_seed(1000 + dim)
+        ln = LayerNorm_FP32(dim=dim, eps=1e-6, elementwise_affine=affine).eval()
+        if affine:
+            with torch.no_grad():
+                ln.weight.copy_(torch.randn(dim))
+                ln.bias.copy_(torch.randn(dim))
+        x = torch.randn(3, 5, dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = ln(x)
+        _save(
+            f"blocks/layernorm_d{dim}_affine{int(affine)}",
+            _save_state_dict(
+                "ln",
+                ln,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                    "meta_affine": _i64(int(affine)),
+                },
+            ),
+        )
+
+    # modulate_fp32 — uses any norm function (we wrap LayerNorm here);
+    # exercises the (norm(x) * (scale + 1) + shift) AdaLN modulation path.
+    dim = 64
+    _set_seed(7)
+    ln = LayerNorm_FP32(dim=dim, eps=1e-6, elementwise_affine=False).eval()
+    x = torch.randn(2, 3, dim, dtype=torch.float32)
+    shift = torch.randn(2, 1, dim, dtype=torch.float32)
+    scale = torch.randn(2, 1, dim, dtype=torch.float32)
+    with torch.no_grad():
+        y = modulate_fp32(ln, x, shift, scale)
+    _save(
+        f"blocks/modulate_d{dim}",
+        {
+            "in_x": x,
+            "in_shift": shift,
+            "in_scale": scale,
+            "out_y": y.float(),
+            "meta_dim": _i64(dim),
+        },
+    )
+
+    # TimestepEmbedder — pure compute (sinusoidal embed + 2-layer MLP).
+    # Stress with a few different (t_embed_dim, freq_size) combos so the
+    # `dim % 2` zero-pad branch is also exercised (use an odd freq_size).
+    for t_embed_dim, freq_size in [(64, 256), (128, 64), (96, 65)]:
+        _set_seed(t_embed_dim + freq_size)
+        te = TimestepEmbedder(t_embed_dim=t_embed_dim, frequency_embedding_size=freq_size).eval()
+        with torch.no_grad():
+            for p in te.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        t = torch.tensor([0.0, 1.0, 250.0, 500.0, 999.0], dtype=torch.float32)
+        with torch.no_grad():
+            y = te(t, dtype=torch.float32)
+        _save(
+            f"blocks/timestep_embedder_d{t_embed_dim}_f{freq_size}",
+            _save_state_dict(
+                "te",
+                te,
+                {
+                    "in_t": t,
+                    "out_y": y.float(),
+                    "meta_t_embed_dim": _i64(t_embed_dim),
+                    "meta_freq_size": _i64(freq_size),
+                },
+            ),
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
+    "blocks": extract_blocks,
 }
 
 
