@@ -42,6 +42,73 @@ if not LONGCAT_SRC.exists():
 sys.path.insert(0, str(LONGCAT_SRC))
 
 
+def _stub_heavy_avatar_imports() -> None:
+    """avatar/attention.py imports a handful of things at module scope that
+    aren't actually used in the path we're testing — block-sparse attention
+    (triton-backed; doesn't build on aarch64) and the audio_process package
+    (librosa/transformers/torchaudio). Pre-register no-op stubs for both so
+    the import chain succeeds; the multitalk paths that would call into them
+    are explicit scope cuts in the Rust port and raise if anyone re-enables
+    them under the stub."""
+    import types
+
+    def _make_stub(fq_name: str, **attrs):
+        m = types.ModuleType(fq_name)
+        m.__path__ = []  # treat as a package
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        return m
+
+    def _raise(*_args, **_kwargs):
+        raise NotImplementedError("stubbed for fixture extraction")
+
+    bsa_pkg = _make_stub("longcat_video.block_sparse_attention")
+    bsa_iface = _make_stub(
+        "longcat_video.block_sparse_attention.bsa_interface",
+        flash_attn_bsa_3d=_raise,
+    )
+    audio_pkg = _make_stub("longcat_video.audio_process")
+    audio_tu = _make_stub(
+        "longcat_video.audio_process.torch_utils",
+        get_attn_map_with_target=_raise,
+    )
+    cp_pkg = _make_stub("longcat_video.context_parallel")
+    cp_util = _make_stub(
+        "longcat_video.context_parallel.context_parallel_util",
+        gather_cp=lambda *a, **k: _raise(),
+        split_cp_2d=lambda *a, **k: _raise(),
+    )
+    # ulysses_wrapper is a decorator — return the function unchanged so the
+    # decorated _process_attn keeps its signature.
+    cp_ul = _make_stub(
+        "longcat_video.context_parallel.ulysses_wrapper",
+        ulysses_wrapper=lambda f: f,
+    )
+
+    # xformers.memory_efficient_attention is unavailable on aarch64. Stub it
+    # with torch SDPA so the dense softmax path matches the candle reference.
+    xfm = _make_stub("xformers")
+    xfm_ops = _make_stub("xformers.ops")
+
+    def memory_efficient_attention(q, k, v, attn_bias=None, op=None, **_):
+        # Inputs come in as (B, M, H, K). torch's SDPA expects (B, H, M, K).
+        import torch.nn.functional as F
+        q_ = q.transpose(1, 2)
+        k_ = k.transpose(1, 2)
+        v_ = v.transpose(1, 2)
+        out = F.scaled_dot_product_attention(q_, k_, v_, attn_mask=attn_bias)
+        return out.transpose(1, 2).contiguous()
+
+    xfm_ops.memory_efficient_attention = memory_efficient_attention
+    xfm.ops = xfm_ops
+
+    for m in [bsa_pkg, bsa_iface, audio_pkg, audio_tu, cp_pkg, cp_util, cp_ul, xfm, xfm_ops]:
+        sys.modules.setdefault(m.__name__, m)
+
+
+_stub_heavy_avatar_imports()
+
+
 def _set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -1438,6 +1505,70 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_single_stream_attn():
+    from longcat_video.modules.avatar.attention import SingleStreamAttention
+
+    print("[avatar_single_stream_attn]")
+    # Text-to-video path: num_cond_latents=None, x_ref_attn_map=None,
+    # human_num=None — the only branch the initial Rust port handles.
+    # The checkpoint uses qkv_bias=True, qk_norm=True. Class range params
+    # do not affect this path (only multitalk uses them) but we keep them
+    # at the config defaults for state-dict shape parity.
+    cases = [
+        # (dim, encoder_dim, num_heads, B, N_t, S_video, M_audio)
+        (32, 16, 2, 1, 2, 6, 4),
+        (64, 24, 4, 2, 3, 5, 8),
+        (128, 32, 8, 1, 2, 8, 6),
+    ]
+    for dim, enc_dim, num_heads, b, n_t, s, m in cases:
+        _set_seed(dim * 100 + num_heads * 10 + b + n_t + s + m)
+        attn = SingleStreamAttention(
+            dim=dim,
+            encoder_hidden_states_dim=enc_dim,
+            num_heads=num_heads,
+            qkv_bias=True,
+            qk_norm=True,
+            class_range=24,
+            class_interval=4,
+            cp_split_hw=None,
+            enable_flashattn3=False,
+            enable_flashattn2=False,
+            # Use xformers for the reference: it gives the dense softmax that
+            # the candle SDPA fallback also computes, with no flash-specific
+            # numerical drift. The Rust port's "scaled_dot_product_attention"
+            # helper matches this math.
+            enable_xformers=True,
+        ).eval()
+        # Random-init all parameters (no checkpoint here).
+        with torch.no_grad():
+            for p in attn.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        # Inputs: x is (B, N, C) with N=N_t*S; cond is (B*N_t, M, C_a).
+        x = torch.randn(b, n_t * s, dim, dtype=torch.float32)
+        cond = torch.randn(b * n_t, m, enc_dim, dtype=torch.float32)
+        with torch.no_grad():
+            # _, output = attn(x, cond, shape=(N_t, ...), num_cond_latents=None)
+            # The shape tuple's first entry is N_t; downstream uses only [0].
+            _none, output = attn(x, cond, shape=(n_t, 1, 1), num_cond_latents=None)
+        # Save state dict + IO + meta under the `weight.<name>` convention
+        # used by the other attention/blocks fixtures.
+        tensors = _save_state_dict("attn", attn, {
+            "in_x": x,
+            "in_cond": cond,
+            "out_y": output.float(),
+            "meta_dim": _i64(dim),
+            "meta_enc_dim": _i64(enc_dim),
+            "meta_num_heads": _i64(num_heads),
+            "meta_n_t": _i64(n_t),
+            "meta_s": _i64(s),
+            "meta_m": _i64(m),
+        })
+        _save(
+            f"avatar_single_stream_attn/t2v_d{dim}_enc{enc_dim}_h{num_heads}_b{b}_t{n_t}_s{s}_m{m}",
+            tensors,
+        )
+
+
 def extract_avatar_rope_1d():
     from longcat_video.modules.avatar.rope_3d import RotaryPositionalEmbedding1D
 
@@ -1486,6 +1617,7 @@ LAYERS = {
     "vae_pipeline": extract_vae_encoder_decoder,
     "autoencoder": extract_autoencoder,
     "avatar_rope_1d": extract_avatar_rope_1d,
+    "avatar_single_stream_attn": extract_avatar_single_stream_attn,
 }
 
 
