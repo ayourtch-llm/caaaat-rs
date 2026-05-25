@@ -2152,6 +2152,85 @@ def extract_text_encoder_relbias():
         )
 
 
+def extract_text_encoder_layer_norm():
+    from transformers.models.umt5.modeling_umt5 import UMT5LayerNorm
+
+    print("[text_encoder_layer_norm]")
+    cases = [
+        # (B, T, d_model, seed)
+        (1, 4, 16, 300),
+        (2, 8, 64, 301),
+    ]
+    for b, t, d, seed in cases:
+        _set_seed(seed)
+        ln = UMT5LayerNorm(d, eps=1e-6)
+        # Randomize the weight so we exercise the affine multiply.
+        with torch.no_grad():
+            ln.weight.copy_(torch.randn_like(ln.weight))
+        x = torch.randn(b, t, d, dtype=torch.float32)
+        with torch.no_grad():
+            y = ln(x)
+        _save(
+            f"text_encoder_layer_norm/b{b}_t{t}_d{d}",
+            {
+                "in_x": x.contiguous(),
+                "out_y": y.float().contiguous(),
+                "weight.weight": ln.weight.detach().float().contiguous(),
+                "meta_d": _i64(d),
+            },
+        )
+
+
+def extract_text_encoder_layer_ff():
+    from transformers.models.umt5.configuration_umt5 import UMT5Config
+    from transformers.models.umt5.modeling_umt5 import UMT5LayerFF
+
+    print("[text_encoder_layer_ff]")
+    cases = [
+        # (B, T, d_model, d_ff, seed)
+        (1, 4, 16, 64, 400),
+        (2, 8, 32, 128, 401),
+        (1, 6, 64, 256, 402),
+    ]
+    for b, t, d_model, d_ff, seed in cases:
+        _set_seed(seed)
+        cfg = UMT5Config(
+            d_model=d_model,
+            d_ff=d_ff,
+            d_kv=8,
+            num_heads=2,
+            num_layers=1,
+            dropout_rate=0.0,
+            is_decoder=False,
+            feed_forward_proj="gated-gelu",
+        )
+        ff = UMT5LayerFF(cfg)
+        ff.eval()
+        # Randomize layer_norm.weight (default is ones), to exercise the affine.
+        with torch.no_grad():
+            ff.layer_norm.weight.copy_(torch.randn_like(ff.layer_norm.weight))
+        x = torch.randn(b, t, d_model, dtype=torch.float32)
+        with torch.no_grad():
+            y = ff(x)
+        tensors = {
+            "in_x": x.contiguous(),
+            "out_y": y.float().contiguous(),
+            "weight.layer_norm.weight": ff.layer_norm.weight.detach().float().contiguous(),
+            "weight.DenseReluDense.wi_0.weight": ff.DenseReluDense.wi_0.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.DenseReluDense.wi_1.weight": ff.DenseReluDense.wi_1.weight.detach()
+            .float()
+            .contiguous(),
+            "weight.DenseReluDense.wo.weight": ff.DenseReluDense.wo.weight.detach()
+            .float()
+            .contiguous(),
+            "meta_d_model": _i64(d_model),
+            "meta_d_ff": _i64(d_ff),
+        }
+        _save(f"text_encoder_layer_ff/b{b}_t{t}_d{d_model}_ff{d_ff}", tensors)
+
+
 def extract_text_encoder_self_attention():
     from transformers.models.umt5.configuration_umt5 import UMT5Config
     from transformers.models.umt5.modeling_umt5 import UMT5Attention
@@ -2248,6 +2327,8 @@ LAYERS = {
     "diagonal_gaussian": extract_diagonal_gaussian,
     "text_encoder_relbias": extract_text_encoder_relbias,
     "text_encoder_self_attention": extract_text_encoder_self_attention,
+    "text_encoder_layer_norm": extract_text_encoder_layer_norm,
+    "text_encoder_layer_ff": extract_text_encoder_layer_ff,
 }
 
 
