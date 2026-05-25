@@ -922,6 +922,131 @@ def extract_conv3d() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Wan VAE primitives: AvgDown3D, DupUp3D, WanRMSNorm, WanUpsample, WanCausalConv3d
+# ---------------------------------------------------------------------------
+
+
+def extract_vae_primitives() -> None:
+    from longcat_video.modules.autoencoder_kl_wan import (
+        AvgDown3D, DupUp3D, WanRMS_norm, WanUpsample, WanCausalConv3d,
+    )
+    import torch.nn.functional as F
+
+    print("[vae_primitives]")
+
+    # --- WanRMSNorm (5D inputs, channel_first=True, images=False so gamma is (C,1,1,1)) ---
+    for dim, b, t, h, w in [(8, 2, 3, 4, 4), (16, 1, 2, 8, 8)]:
+        _set_seed(dim * 100 + b + t + h + w)
+        norm = WanRMS_norm(dim=dim, channel_first=True, images=False, bias=True).eval()
+        with torch.no_grad():
+            norm.gamma.copy_(torch.randn_like(norm.gamma))
+            norm.bias.copy_(torch.randn_like(norm.bias))
+        x = torch.randn(b, dim, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = norm(x)
+        _save(
+            f"vae_primitives/rmsnorm_d{dim}_b{b}_t{t}_y{h}_x{w}",
+            _save_state_dict(
+                "norm", norm,
+                {"in_x": x, "out_y": y.float(), "meta_dim": _i64(dim)},
+            ),
+        )
+
+    # --- WanCausalConv3d ---
+    # In the VAE, the relevant configs are:
+    #   - kernel=(3,1,1) padding=(1,0,0) — pure temporal causal (k=3, pad 2 on the left)
+    #   - kernel=(3,3,3) padding=(1,1,1) — usual 3x3x3 with causal time
+    #   - kernel=(3,1,1) padding=(0,0,0) stride=(2,1,1) — downsampling temporal causal
+    cases = [
+        ((3, 1, 1), (1, 1, 1), (1, 0, 0), 4, 8, 1, 6, 5, 5),
+        ((3, 3, 3), (1, 1, 1), (1, 1, 1), 8, 8, 1, 4, 4, 4),
+        ((3, 1, 1), (2, 1, 1), (0, 0, 0), 4, 4, 1, 5, 4, 4),
+    ]
+    for ks, st, pad, in_c, out_c, b, t, h, w in cases:
+        _set_seed(in_c * 1000 + out_c * 100 + ks[0] + ks[1] + ks[2])
+        conv = WanCausalConv3d(in_c, out_c, kernel_size=ks, stride=st, padding=pad).eval()
+        with torch.no_grad():
+            for p in conv.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(b, in_c, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = conv(x)
+        suffix = f"i{in_c}_o{out_c}_k{ks[0]}{ks[1]}{ks[2]}_s{st[0]}{st[1]}{st[2]}_p{pad[0]}{pad[1]}{pad[2]}"
+        _save(
+            f"vae_primitives/causal_conv3d_{suffix}",
+            _save_state_dict(
+                "conv", conv,
+                {
+                    "in_x": x, "out_y": y.float(),
+                    "meta_in_out": _i64(in_c, out_c),
+                    "meta_kernel": _i64(*ks),
+                    "meta_stride": _i64(*st),
+                    "meta_padding": _i64(*pad),
+                },
+            ),
+        )
+
+    # --- AvgDown3D ---
+    # factor_t * factor_s * factor_s patches averaged into out_channels groups.
+    cases_avg = [
+        # (in_c, out_c, factor_t, factor_s, B, T, H, W)
+        (4, 4, 2, 2, 1, 4, 6, 6),
+        (8, 16, 1, 2, 2, 3, 4, 4),
+    ]
+    for in_c, out_c, ft, fs, b, t, h, w in cases_avg:
+        _set_seed(in_c + out_c + ft + fs + b + t + h + w)
+        mod = AvgDown3D(in_c, out_c, factor_t=ft, factor_s=fs).eval()
+        x = torch.randn(b, in_c, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = mod(x)
+        _save(
+            f"vae_primitives/avg_down3d_i{in_c}_o{out_c}_ft{ft}_fs{fs}_b{b}_t{t}_y{h}_x{w}",
+            {
+                "in_x": x, "out_y": y.float(),
+                "meta_in_out": _i64(in_c, out_c),
+                "meta_factors": _i64(ft, fs),
+            },
+        )
+
+    # --- DupUp3D --- (with both first_chunk=False and =True)
+    cases_dup = [
+        # (in_c, out_c, factor_t, factor_s, B, T, H, W, first_chunk)
+        (8, 4, 2, 2, 1, 2, 3, 3, False),
+        (16, 4, 1, 2, 2, 3, 2, 2, False),
+        (8, 4, 2, 2, 1, 2, 3, 3, True),
+    ]
+    for in_c, out_c, ft, fs, b, t, h, w, fc in cases_dup:
+        _set_seed(in_c + out_c + ft + fs + b + t + h + w + int(fc) * 100)
+        mod = DupUp3D(in_c, out_c, factor_t=ft, factor_s=fs).eval()
+        x = torch.randn(b, in_c, t, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = mod(x, first_chunk=fc)
+        _save(
+            f"vae_primitives/dup_up3d_i{in_c}_o{out_c}_ft{ft}_fs{fs}_b{b}_t{t}_y{h}_x{w}_fc{int(fc)}",
+            {
+                "in_x": x, "out_y": y.float(),
+                "meta_in_out": _i64(in_c, out_c),
+                "meta_factors": _i64(ft, fs),
+                "meta_first_chunk": _i64(int(fc)),
+            },
+        )
+
+    # --- WanUpsample (nearest-exact 2D, scale=2) ---
+    # WanUpsample only handles 4D inputs (spatial). The Wan VAE applies it
+    # after reshaping (B, C, T, H, W) → (B*T, C, H, W).
+    for c, b, h, w in [(4, 2, 5, 5), (8, 1, 3, 7)]:
+        _set_seed(c + b + h + w)
+        up = WanUpsample(scale_factor=(2.0, 2.0), mode="nearest-exact")
+        x = torch.randn(b, c, h, w, dtype=torch.float32)
+        with torch.no_grad():
+            y = up(x)
+        _save(
+            f"vae_primitives/upsample_nearest_exact_c{c}_b{b}_h{h}_w{w}",
+            {"in_x": x, "out_y": y.float(), "meta_chw": _i64(c, h, w)},
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -932,6 +1057,7 @@ LAYERS = {
     "pipeline_loop": extract_pipeline_loop,
     "pipeline_cfg": extract_pipeline_cfg,
     "conv3d": extract_conv3d,
+    "vae_primitives": extract_vae_primitives,
 }
 
 

@@ -5,3 +5,4 @@ pub mod dit;
 pub mod dit_block;
 pub mod rope_3d;
 pub mod scheduler;
+pub mod vae;
