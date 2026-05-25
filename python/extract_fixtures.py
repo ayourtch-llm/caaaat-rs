@@ -341,6 +341,101 @@ def extract_blocks() -> None:
         },
     )
 
+    # PatchEmbed3D — Conv3d with kernel = stride = patch. The Rust port
+    # implements this as patchify + Linear; weight reshape is `(embed,
+    # C_in*pT*pH*pW)`. Provide a few patch sizes and channel counts.
+    from longcat_video.modules.blocks import PatchEmbed3D
+    for in_chans, embed_dim, patch in [(3, 64, (1, 2, 2)), (4, 96, (1, 2, 2)), (8, 128, (2, 2, 2))]:
+        _set_seed(in_chans * 1000 + embed_dim * 10 + patch[0] + patch[1] + patch[2])
+        pe = PatchEmbed3D(patch_size=patch, in_chans=in_chans, embed_dim=embed_dim).eval()
+        with torch.no_grad():
+            for p in pe.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        # Choose dims divisible by patch.
+        t_in = 4 if patch[0] == 1 else 4
+        h_in, w_in = 8, 8
+        x = torch.randn(2, in_chans, t_in, h_in, w_in, dtype=torch.float32)
+        with torch.no_grad():
+            y = pe(x)  # (B, N, embed_dim)
+        _save(
+            f"blocks/patch_embed3d_c{in_chans}_e{embed_dim}_p{patch[0]}{patch[1]}{patch[2]}",
+            _save_state_dict(
+                "pe",
+                pe,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_in_chans": _i64(in_chans),
+                    "meta_embed_dim": _i64(embed_dim),
+                    "meta_patch": _i64(*patch),
+                    "meta_input_thw": _i64(t_in, h_in, w_in),
+                },
+            ),
+        )
+
+    # CaptionEmbedder — Linear → GELU(tanh) → Linear, on shape (B, 1, N, C_in).
+    from longcat_video.modules.blocks import CaptionEmbedder
+    for in_c, hidden in [(64, 128), (256, 256)]:
+        _set_seed(in_c + hidden)
+        ce = CaptionEmbedder(in_channels=in_c, hidden_size=hidden).eval()
+        with torch.no_grad():
+            for p in ce.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        x = torch.randn(2, 1, 10, in_c, dtype=torch.float32)
+        with torch.no_grad():
+            y = ce(x)
+        _save(
+            f"blocks/caption_embedder_i{in_c}_h{hidden}",
+            _save_state_dict(
+                "ce",
+                ce,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_in_channels": _i64(in_c),
+                    "meta_hidden_size": _i64(hidden),
+                },
+            ),
+        )
+
+    # FinalLayer_FP32 — AdaLN (no gate) + Linear to (T_p*H_p*W_p*C_out).
+    from longcat_video.modules.blocks import FinalLayer_FP32
+    cases_fl = [
+        # (hidden_size, num_patch, out_channels, adaln_dim, B, T, H, W)
+        (64, 4, 4, 32, 2, 2, 4, 4),
+        (96, 4, 8, 48, 1, 3, 4, 4),
+    ]
+    for hidden_size, num_patch, out_ch, adaln_dim, b, t, h, w in cases_fl:
+        _set_seed(hidden_size + num_patch * 10 + out_ch * 100)
+        fl = FinalLayer_FP32(
+            hidden_size=hidden_size,
+            num_patch=num_patch,
+            out_channels=out_ch,
+            adaln_tembed_dim=adaln_dim,
+        ).eval()
+        with torch.no_grad():
+            for p in fl.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        seq = t * h * w
+        x = torch.randn(b, seq, hidden_size, dtype=torch.float32)
+        t_emb = torch.randn(b, t, adaln_dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = fl(x, t_emb, (t, h, w))
+        _save(
+            f"blocks/final_layer_d{hidden_size}_p{num_patch}_o{out_ch}_a{adaln_dim}_b{b}_t{t}_y{h}_x{w}",
+            _save_state_dict(
+                "fl",
+                fl,
+                {
+                    "in_x": x,
+                    "in_t": t_emb,
+                    "out_y": y.float(),
+                    "meta_dims": _i64(hidden_size, num_patch, out_ch, adaln_dim),
+                    "meta_shape": _i64(b, t, h, w),
+                },
+            ),
+        )
+
     # TimestepEmbedder — pure compute (sinusoidal embed + 2-layer MLP).
     # Stress with a few different (t_embed_dim, freq_size) combos so the
     # `dim % 2` zero-pad branch is also exercised (use an odd freq_size).

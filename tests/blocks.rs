@@ -5,8 +5,8 @@ mod common;
 use std::collections::HashMap;
 
 use caaaat_rs::modules::blocks::{
-    FeedForwardSwiGLU, LayerNormFp32, RmsNormFp32, TimestepEmbedder, modulate_layernorm,
-    sinusoidal_timestep_embedding,
+    CaptionEmbedder, FeedForwardSwiGLU, FinalLayerFp32, LayerNormFp32, PatchEmbed3D, RmsNormFp32,
+    TimestepEmbedder, modulate_layernorm, sinusoidal_timestep_embedding,
 };
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -141,4 +141,98 @@ fn sinusoidal_empty_is_clean() {
     let t = Tensor::from_vec(Vec::<f32>::new(), &[0], &Device::Cpu).unwrap();
     let emb = sinusoidal_timestep_embedding(&t, 8, 10_000.0).unwrap();
     assert_eq!(emb.dims(), &[0, 8]);
+}
+
+// ---------- PatchEmbed3D ----------
+
+fn read_meta_vec(t: &Tensor) -> Vec<usize> {
+    t.to_vec1::<i64>()
+        .expect("i64[N]")
+        .into_iter()
+        .map(|v| v as usize)
+        .collect()
+}
+
+fn check_patch_embed(rel: &str) {
+    let Some(fix) = load_fixture(rel) else {
+        eprintln!("skipping {rel}: fixture missing — {HINT}");
+        return;
+    };
+    let in_chans = read_i64_scalar(&fix["meta_in_chans"]);
+    let embed_dim = read_i64_scalar(&fix["meta_embed_dim"]);
+    let patch = read_meta_vec(&fix["meta_patch"]);
+    let pe = PatchEmbed3D::new(
+        (patch[0], patch[1], patch[2]),
+        in_chans,
+        embed_dim,
+        vb_from(&fix),
+    )
+    .expect("PatchEmbed3D");
+    let got = pe.forward(&fix["in_x"]).expect("pe fwd");
+    assert_allclose(&got, &fix["out_y"], 5e-5, 5e-5, rel);
+}
+
+#[test]
+fn patch_embed_c3_e64() {
+    check_patch_embed("blocks/patch_embed3d_c3_e64_p122");
+}
+#[test]
+fn patch_embed_c4_e96() {
+    check_patch_embed("blocks/patch_embed3d_c4_e96_p122");
+}
+#[test]
+fn patch_embed_c8_e128_pt2() {
+    check_patch_embed("blocks/patch_embed3d_c8_e128_p222");
+}
+
+// ---------- CaptionEmbedder ----------
+
+fn check_caption(rel: &str) {
+    let Some(fix) = load_fixture(rel) else {
+        eprintln!("skipping {rel}: fixture missing — {HINT}");
+        return;
+    };
+    let in_c = read_i64_scalar(&fix["meta_in_channels"]);
+    let hidden = read_i64_scalar(&fix["meta_hidden_size"]);
+    let ce = CaptionEmbedder::new(in_c, hidden, vb_from(&fix)).expect("CaptionEmbedder");
+    let got = ce.forward(&fix["in_x"]).expect("ce fwd");
+    assert_allclose(&got, &fix["out_y"], 5e-5, 5e-5, rel);
+}
+
+#[test]
+fn caption_embedder_64_128() {
+    check_caption("blocks/caption_embedder_i64_h128");
+}
+#[test]
+fn caption_embedder_256_256() {
+    check_caption("blocks/caption_embedder_i256_h256");
+}
+
+// ---------- FinalLayer_FP32 ----------
+
+fn check_final(rel: &str) {
+    let Some(fix) = load_fixture(rel) else {
+        eprintln!("skipping {rel}: fixture missing — {HINT}");
+        return;
+    };
+    let dims = read_meta_vec(&fix["meta_dims"]);
+    let shape = read_meta_vec(&fix["meta_shape"]);
+    let (hidden_size, num_patch, out_ch, adaln_dim) = (dims[0], dims[1], dims[2], dims[3]);
+    let (_b, t, h, w) = (shape[0], shape[1], shape[2], shape[3]);
+    let fl =
+        FinalLayerFp32::new(hidden_size, num_patch, out_ch, adaln_dim, vb_from(&fix))
+            .expect("FinalLayer");
+    let got = fl
+        .forward(&fix["in_x"], &fix["in_t"], (t, h, w))
+        .expect("fl fwd");
+    assert_allclose(&got, &fix["out_y"], 5e-5, 5e-5, rel);
+}
+
+#[test]
+fn final_layer_64() {
+    check_final("blocks/final_layer_d64_p4_o4_a32_b2_t2_y4_x4");
+}
+#[test]
+fn final_layer_96() {
+    check_final("blocks/final_layer_d96_p4_o8_a48_b1_t3_y4_x4");
 }

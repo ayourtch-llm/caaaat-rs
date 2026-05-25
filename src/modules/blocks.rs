@@ -199,6 +199,185 @@ impl TimestepEmbedder {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PatchEmbed3D (patchify + Linear, equivalent to stride=kernel Conv3d)
+// ---------------------------------------------------------------------------
+
+/// `PatchEmbed3D` — the Python original uses `nn.Conv3d(in_chans, embed_dim,
+/// kernel=stride=patch_size)`. candle 0.10 doesn't ship Conv3d, but for
+/// non-overlapping patches it's mathematically identical to: rearrange the
+/// volume into (..., C*pT*pH*pW)-vectors and apply a linear projection.
+///
+/// Conv3d weight tensors load directly after a reshape from
+/// `(embed_dim, C, pT, pH, pW)` to `(embed_dim, C*pT*pH*pW)`.
+#[derive(Debug, Clone)]
+pub struct PatchEmbed3D {
+    pub patch_size: (usize, usize, usize),
+    pub in_chans: usize,
+    pub embed_dim: usize,
+    weight: Tensor, // (embed_dim, C*pT*pH*pW)
+    bias: Tensor,   // (embed_dim,)
+}
+
+impl PatchEmbed3D {
+    pub fn new(
+        patch_size: (usize, usize, usize),
+        in_chans: usize,
+        embed_dim: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let (pt, ph, pw) = patch_size;
+        let flat = in_chans * pt * ph * pw;
+        // PyTorch stores Conv3d weight as (out_channels, in_channels, kT, kH, kW).
+        let weight_5d = vb.pp("proj").get((embed_dim, in_chans, pt, ph, pw), "weight")?;
+        let weight = weight_5d.reshape((embed_dim, flat))?;
+        let bias = vb.pp("proj").get(embed_dim, "bias")?;
+        Ok(Self {
+            patch_size,
+            in_chans,
+            embed_dim,
+            weight,
+            bias,
+        })
+    }
+
+    /// `x`: `(B, C, T, H, W)` with `T % pT == H % pH == W % pW == 0`.
+    /// Returns `(B, N, embed_dim)` where `N = (T/pT) * (H/pH) * (W/pW)`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, c, t, h, w) = x.dims5()?;
+        let (pt, ph, pw) = self.patch_size;
+        if c != self.in_chans {
+            candle_core::bail!("in channels {c} != {}", self.in_chans);
+        }
+        if t % pt != 0 || h % ph != 0 || w % pw != 0 {
+            candle_core::bail!(
+                "input shape {:?} not divisible by patch {:?}",
+                (t, h, w),
+                (pt, ph, pw)
+            );
+        }
+        let (nt, nh, nw) = (t / pt, h / ph, w / pw);
+
+        // (B, C, T, H, W) → (B, C, Nt, pT, Nh, pH, Nw, pW)
+        let x = x.reshape(&[b, c, nt, pt, nh, ph, nw, pw][..])?;
+        // permute to (B, Nt, Nh, Nw, C, pT, pH, pW)
+        let x = x.permute([0, 2, 4, 6, 1, 3, 5, 7])?.contiguous()?;
+        let flat = c * pt * ph * pw;
+        // Flatten batch+spatial into a single leading dim so we can use a
+        // plain 2-D matmul (candle's broadcast_matmul rejects rank-5 lhs).
+        let n = nt * nh * nw;
+        let patches = x.reshape((b * n, flat))?;
+        let weight_t = self.weight.t()?.contiguous()?; // (flat, embed_dim)
+        let y = patches.matmul(&weight_t)?; // (B*N, embed_dim)
+        let y = y.broadcast_add(&self.bias)?;
+        y.reshape((b, n, self.embed_dim))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CaptionEmbedder (text conditioning projection)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct CaptionEmbedder {
+    pub in_channels: usize,
+    pub hidden_size: usize,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+impl CaptionEmbedder {
+    pub fn new(in_channels: usize, hidden_size: usize, vb: VarBuilder) -> Result<Self> {
+        let proj = vb.pp("y_proj");
+        Ok(Self {
+            in_channels,
+            hidden_size,
+            // Sequential: [0]=Linear, [1]=GELU(tanh), [2]=Linear.
+            fc1: linear(in_channels, hidden_size, proj.pp("0"))?,
+            fc2: linear(hidden_size, hidden_size, proj.pp("2"))?,
+        })
+    }
+
+    /// `x`: `(B, 1, N, in_channels)` text embeddings. Returns
+    /// `(B, 1, N, hidden_size)`. The singleton dim is preserved (the Python
+    /// caller squeezes it later).
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let h = self.fc1.forward(x)?;
+        // PyTorch `nn.GELU(approximate="tanh")` is the tanh approximation;
+        // candle's `Tensor::gelu()` uses the tanh approximation (the "new"
+        // GELU). `gelu_erf()` is the exact form — don't use it here.
+        let h = h.gelu()?;
+        self.fc2.forward(&h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FinalLayer_FP32 (AdaLN modulation + Linear, no gating, no patch unfold)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FinalLayerFp32 {
+    pub hidden_size: usize,
+    pub num_patch: usize,
+    pub out_channels: usize,
+    pub adaln_tembed_dim: usize,
+    norm_final: LayerNormFp32,
+    linear: Linear,
+    adaln_linear: Linear,
+}
+
+impl FinalLayerFp32 {
+    pub fn new(
+        hidden_size: usize,
+        num_patch: usize,
+        out_channels: usize,
+        adaln_tembed_dim: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Ok(Self {
+            hidden_size,
+            num_patch,
+            out_channels,
+            adaln_tembed_dim,
+            norm_final: LayerNormFp32::no_affine(hidden_size, 1e-6),
+            linear: linear(hidden_size, num_patch * out_channels, vb.pp("linear"))?,
+            adaln_linear: linear(
+                adaln_tembed_dim,
+                2 * hidden_size,
+                vb.pp("adaLN_modulation").pp("1"),
+            )?,
+        })
+    }
+
+    /// `x`: `(B, N, hidden_size)` where `N = T*H*W` after patch embedding.
+    /// `t`: `(B, T, adaln_tembed_dim)` per-frame timestep embedding.
+    /// Returns `(B, N, num_patch * out_channels)`.
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        latent_shape: (usize, usize, usize),
+    ) -> Result<Tensor> {
+        let (b, n, c) = x.dims3()?;
+        let (t_dim, _, _) = latent_shape;
+        if n % t_dim != 0 {
+            candle_core::bail!("seq dim {n} not divisible by T={t_dim}");
+        }
+        let s_per_frame = n / t_dim;
+
+        // adaLN: SiLU(t) -> Linear -> (B, T, 2*C) -> chunks of (B, T, 1, C).
+        let t_silu = candle_nn::ops::silu(&t.to_dtype(DType::F32)?)?;
+        let mod_params = self.adaln_linear.forward(&t_silu)?.unsqueeze(2)?;
+        let chunks = mod_params.chunk(2, D::Minus1)?;
+        let (shift, scale) = (&chunks[0], &chunks[1]);
+
+        let x4 = x.reshape((b, t_dim, s_per_frame, c))?;
+        let x_m = modulate_layernorm(&self.norm_final, &x4, shift, scale)?
+            .reshape((b, n, c))?;
+        self.linear.forward(&x_m)
+    }
+}
+
 /// Standard sinusoidal timestep embedding: produces `(N, dim)` from a
 /// 1-D timestep vector. The output is always f32; cast in the caller.
 pub fn sinusoidal_timestep_embedding(t: &Tensor, dim: usize, max_period: f64) -> Result<Tensor> {
