@@ -2152,6 +2152,77 @@ def extract_text_encoder_relbias():
         )
 
 
+def extract_text_encoder_self_attention():
+    from transformers.models.umt5.configuration_umt5 import UMT5Config
+    from transformers.models.umt5.modeling_umt5 import UMT5Attention
+
+    print("[text_encoder_self_attention]")
+
+    # Cover small + mid configs. The LongCat checkpoint uses UMT5-XXL
+    # (d_model=4096, num_heads=64, d_kv=64). We stick to tiny configs
+    # for fixture speed but keep the relative-bias plumbing identical.
+    cases = [
+        # (B, T, d_model, n_heads, d_kv, num_buckets, max_distance, seed, mask?)
+        (1, 8, 32, 4, 8, 32, 128, 200, False),
+        (2, 6, 24, 3, 8, 32, 128, 201, True),
+        (1, 12, 64, 8, 8, 32, 128, 202, True),
+    ]
+    for b, t, d_model, n_heads, d_kv, num_buckets, max_distance, seed, use_mask in cases:
+        _set_seed(seed)
+        cfg = UMT5Config(
+            d_model=d_model,
+            d_kv=d_kv,
+            num_heads=n_heads,
+            d_ff=d_model * 2,
+            num_layers=1,
+            relative_attention_num_buckets=num_buckets,
+            relative_attention_max_distance=max_distance,
+            dropout_rate=0.0,
+            is_decoder=False,
+        )
+        attn = UMT5Attention(cfg, has_relative_attention_bias=True, layer_idx=0)
+        attn.eval()
+
+        hidden = torch.randn(b, t, d_model, dtype=torch.float32)
+        if use_mask:
+            # Padding mask: 1 for keep, 0 for pad. Then Python builds:
+            #   (1 - mask)[:, None, None, :] * float_min
+            # We pass that additive form directly through Rust, so it's
+            # what we save.
+            pad_mask = torch.ones(b, t, dtype=torch.float32)
+            pad_mask[:, t // 2 :] = 0.0  # mask the back half of every row
+            additive = (1.0 - pad_mask)[:, None, None, :] * torch.finfo(torch.float32).min
+        else:
+            additive = None
+
+        with torch.no_grad():
+            out, _ = attn(hidden, attention_mask=additive)
+
+        tensors = {
+            "in_hidden": hidden.contiguous(),
+            "out_attn": out.float().contiguous(),
+            "weight.q.weight": attn.q.weight.detach().float().contiguous(),
+            "weight.k.weight": attn.k.weight.detach().float().contiguous(),
+            "weight.v.weight": attn.v.weight.detach().float().contiguous(),
+            "weight.o.weight": attn.o.weight.detach().float().contiguous(),
+            "weight.relative_attention_bias.weight": attn.relative_attention_bias.weight.detach()
+            .float()
+            .contiguous(),
+            "meta_b": _i64(b),
+            "meta_t": _i64(t),
+            "meta_d_model": _i64(d_model),
+            "meta_n_heads": _i64(n_heads),
+            "meta_d_kv": _i64(d_kv),
+            "meta_num_buckets": _i64(num_buckets),
+            "meta_max_distance": _i64(max_distance),
+        }
+        if use_mask:
+            tensors["in_attn_mask"] = additive.float().contiguous()
+
+        tag = f"b{b}_t{t}_d{d_model}_h{n_heads}_kv{d_kv}{'_m' if use_mask else ''}"
+        _save(f"text_encoder_self_attention/{tag}", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -2176,6 +2247,7 @@ LAYERS = {
     "avatar_dit_full": extract_avatar_dit_full,
     "diagonal_gaussian": extract_diagonal_gaussian,
     "text_encoder_relbias": extract_text_encoder_relbias,
+    "text_encoder_self_attention": extract_text_encoder_self_attention,
 }
 
 

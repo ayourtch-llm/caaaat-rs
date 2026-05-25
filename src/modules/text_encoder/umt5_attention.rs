@@ -7,8 +7,8 @@
 //! `transformers/models/umt5/modeling_umt5.py`. The encoder branch is
 //! always `is_decoder = False` / bidirectional.
 
-use candle_core::{DType, Device, IndexOp, Result, Tensor};
-use candle_nn::VarBuilder;
+use candle_core::{DType, Device, Module, Result, Tensor};
+use candle_nn::{Linear, VarBuilder, linear_no_bias};
 
 /// Encoder-style (bidirectional) relative-position bucketing.
 ///
@@ -117,11 +117,118 @@ impl RelativeBias {
     }
 }
 
-/// Suppresses the unused-import warning if the file is touched but the
-/// IndexOp helper isn't referenced from this layer yet (will be wired in
-/// the next commit when full attention lands).
-#[allow(dead_code)]
-fn _silence_unused() {
-    let _ = DType::F32;
-    let _ = |t: Tensor| -> Result<Tensor> { t.i((..,)) };
+/// UMT5 encoder self-attention. Matches `UMT5Attention` with
+/// `is_decoder=False`, `has_relative_attention_bias=True`, no past_key_values,
+/// no dropout (eval mode). Pre-LN is applied by `UMT5LayerSelfAttention`
+/// (the caller), so this struct only owns the four projections and the
+/// relative-bias table.
+///
+/// State-dict layout (under the SelfAttention sub-module):
+///   q.weight, k.weight, v.weight, o.weight, relative_attention_bias.weight
+#[derive(Debug, Clone)]
+pub struct Umt5SelfAttention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    o: Linear,
+    rel_bias: RelativeBias,
+    n_heads: usize,
+    d_kv: usize,
+}
+
+impl Umt5SelfAttention {
+    pub fn new(
+        d_model: usize,
+        n_heads: usize,
+        d_kv: usize,
+        num_buckets: usize,
+        max_distance: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let inner_dim = n_heads * d_kv;
+        let q = linear_no_bias(d_model, inner_dim, vb.pp("q"))?;
+        let k = linear_no_bias(d_model, inner_dim, vb.pp("k"))?;
+        let v = linear_no_bias(d_model, inner_dim, vb.pp("v"))?;
+        let o = linear_no_bias(inner_dim, d_model, vb.pp("o"))?;
+        let rel_bias = RelativeBias::new(num_buckets, max_distance, n_heads, vb)?;
+        Ok(Self {
+            q,
+            k,
+            v,
+            o,
+            rel_bias,
+            n_heads,
+            d_kv,
+        })
+    }
+
+    /// `hidden_states`: `(B, T, d_model)` — already layer-normed by the caller.
+    /// `attention_mask`: optional broadcastable additive mask of shape
+    ///   `(B, 1, 1, K)` or `(1, 1, Q, K)` — pre-converted to additive form
+    ///   (0 for keep, `~ -1e9` / `dtype.min` for mask). UMT5Stack constructs
+    ///   this from the padding mask via `(1 - m) * dtype.min`.
+    pub fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, t, _d_model) = hidden_states.dims3()?;
+        let h = self.n_heads;
+        let d = self.d_kv;
+        let device = hidden_states.device();
+
+        // (B, T, H*D) -> (B, T, H, D) -> (B, H, T, D)
+        let q = self
+            .q
+            .forward(hidden_states)?
+            .reshape((b, t, h, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = self
+            .k
+            .forward(hidden_states)?
+            .reshape((b, t, h, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = self
+            .v
+            .forward(hidden_states)?
+            .reshape((b, t, h, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        // scores = q @ k.T  -> (B, H, T, K)
+        let k_t = k.transpose(2, 3)?.contiguous()?;
+        let scores = q.matmul(&k_t)?;
+
+        // position_bias = compute_bias(T, K), then optionally add the
+        // padding-derived attention mask.
+        let key_length = t; // self-attention
+        let mut bias = self.rel_bias.compute_bias(t, key_length, device)?;
+        if let Some(mask) = attention_mask {
+            // Match Python: position_bias = position_bias + attention_mask.
+            // Promote both to f32 to avoid dtype surprises with bf16/f16 callers.
+            bias = bias
+                .to_dtype(DType::F32)?
+                .broadcast_add(&mask.to_dtype(DType::F32)?)?;
+        } else {
+            bias = bias.to_dtype(DType::F32)?;
+        }
+
+        // Add bias and softmax in fp32 (matches Python's `scores.float()`).
+        let scores_f32 = scores.to_dtype(DType::F32)?;
+        let attn_logits = scores_f32.broadcast_add(&bias)?;
+        let attn_weights = candle_nn::ops::softmax_last_dim(&attn_logits)?;
+
+        // Back to input dtype, matmul value.
+        let attn_weights = attn_weights.to_dtype(v.dtype())?;
+        // out = attn @ v  -> (B, H, T, D)
+        let out = attn_weights.matmul(&v)?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape((b, t, h * d))?;
+        self.o.forward(&out)
+    }
+
+    pub fn n_heads(&self) -> usize {
+        self.n_heads
+    }
 }
