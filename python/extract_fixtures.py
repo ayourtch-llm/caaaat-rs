@@ -658,12 +658,81 @@ def extract_dit_block() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# LongCatVideoTransformer3DModel (full DiT, tiny config)
+# ---------------------------------------------------------------------------
+
+
+def extract_dit() -> None:
+    _patch_attention_for_dense()
+    # The DiT pulls in lora_utils and diffusers ModelMixin/ConfigMixin. We
+    # construct the inner module directly so its `__init__` runs without
+    # needing pretrained weights or HF config registration.
+    from longcat_video.modules.longcat_video_dit import LongCatVideoTransformer3DModel
+
+    print("[dit]")
+
+    # Tiny config — keeps fixture file size reasonable while still
+    # exercising every code path (patchify, embedders, 2 blocks, final
+    # layer, unpatchify).
+    cfg = dict(
+        in_channels=4,
+        out_channels=4,
+        hidden_size=64,
+        depth=2,
+        num_heads=4,
+        caption_channels=32,
+        mlp_ratio=4,
+        adaln_tembed_dim=32,
+        frequency_embedding_size=64,
+        patch_size=(1, 2, 2),
+        cp_split_hw=(1, 1),  # disable context parallel
+        text_tokens_zero_pad=False,
+    )
+
+    _set_seed(1234)
+    model = LongCatVideoTransformer3DModel(**cfg).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn_like(p) * 0.02)
+
+    # Inputs.
+    b, t_in, h_in, w_in = 1, 2, 8, 8
+    hidden = torch.randn(b, cfg["in_channels"], t_in, h_in, w_in, dtype=torch.float32)
+    timestep = torch.tensor([500.0], dtype=torch.float32)
+    # (B, 1, M, caption_channels)
+    m_tokens = 6
+    enc = torch.randn(b, 1, m_tokens, cfg["caption_channels"], dtype=torch.float32)
+
+    with torch.no_grad():
+        out = model(hidden, timestep, enc)
+    # out is (B, C_out, T, H, W) cast to f32 inside the model.
+
+    tensors = _save_state_dict("model", model, {
+        "in_hidden": hidden,
+        "in_timestep": timestep,
+        "in_encoder": enc,
+        "out": out.float(),
+        "meta_cfg": _i64(
+            cfg["in_channels"], cfg["out_channels"],
+            cfg["hidden_size"], cfg["depth"],
+            cfg["num_heads"], cfg["caption_channels"],
+            cfg["mlp_ratio"], cfg["adaln_tembed_dim"],
+            cfg["frequency_embedding_size"],
+            cfg["patch_size"][0], cfg["patch_size"][1], cfg["patch_size"][2],
+        ),
+        "meta_input": _i64(b, t_in, h_in, w_in, m_tokens),
+    })
+    _save("dit/tiny", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
     "blocks": extract_blocks,
     "attention": extract_attention,
     "dit_block": extract_dit_block,
+    "dit": extract_dit,
 }
 
 
