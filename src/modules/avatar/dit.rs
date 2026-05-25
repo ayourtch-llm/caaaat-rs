@@ -48,6 +48,14 @@ pub struct LongCatAvatarDitConfig {
     pub audio_prenorm: bool,
     pub class_range: usize,
     pub class_interval: usize,
+
+    /// When true, padded encoder positions (as indicated by
+    /// `encoder_attention_mask == 0`) are zeroed in `encoder_hidden_states`
+    /// before being fed to the block stack. Matches the upstream
+    /// `text_tokens_zero_pad` field on
+    /// `tmp/LongCat-Video-Avatar-1.5/base_model/config.json` (true for
+    /// the shipped 1.5 checkpoint).
+    pub text_tokens_zero_pad: bool,
 }
 
 impl LongCatAvatarDitConfig {
@@ -74,6 +82,7 @@ impl LongCatAvatarDitConfig {
             audio_prenorm: false,
             class_range: 24,
             class_interval: 4,
+            text_tokens_zero_pad: true,
         }
     }
 }
@@ -157,13 +166,14 @@ impl LongCatVideoAvatarTransformer3D {
         hidden_states: &Tensor,
         timestep: &Tensor,
         encoder_hidden_states: &Tensor,
+        encoder_attention_mask: Option<&Tensor>,
         audio_embs: &Tensor,
     ) -> Result<Tensor> {
         let (_, _, t_in, _, _) = hidden_states.dims5()?;
         let n_t = t_in / self.cfg.patch_size.0;
         let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t)?;
         self.forward_with_audio_hidden_states(
-            hidden_states, timestep, encoder_hidden_states, &audio_hidden,
+            hidden_states, timestep, encoder_hidden_states, encoder_attention_mask, &audio_hidden,
         )
     }
 
@@ -282,6 +292,18 @@ impl LongCatVideoAvatarTransformer3D {
     /// `hidden_states`: `(B, C_in, T, H, W)` latent volume
     /// `timestep`: `(B,)` or `(B, N_t)`
     /// `encoder_hidden_states`: `(B, 1, M, caption_channels)`
+    /// `encoder_attention_mask`: optional `(B, M)` mask, `1` for valid
+    ///   tokens, `0` for padding. Same `text_tokens_zero_pad` semantics
+    ///   as the base DiT (`src/modules/dit.rs:136-148`):
+    ///     (a) None — caller asserts all M tokens are valid.
+    ///     (b) Provided with `text_tokens_zero_pad = true` — padded
+    ///         positions are zeroed in `encoder_hidden_states` before
+    ///         the cross-attention.
+    ///     (c) Provided with `text_tokens_zero_pad = false` AND not all
+    ///         positions valid — rejected (no varlen attention in this
+    ///         port).
+    ///   Non-uniform per-batch seqlens are rejected (cross-attn is
+    ///   batched).
     /// `audio_hidden_states`: `(B*N_t, M_audio, output_dim)` — output of
     ///   `audio_proj` plus the upstream `rearrange("b t n c -> (b t) n c")`.
     ///   This is exactly what `LongCatAvatarSingleStreamBlock.forward` expects.
@@ -290,6 +312,7 @@ impl LongCatVideoAvatarTransformer3D {
         hidden_states: &Tensor,
         timestep: &Tensor,
         encoder_hidden_states: &Tensor,
+        encoder_attention_mask: Option<&Tensor>,
         audio_hidden_states: &Tensor,
     ) -> Result<Tensor> {
         let (b, _, t_in, h_in, w_in) = hidden_states.dims5()?;
@@ -328,9 +351,56 @@ impl LongCatVideoAvatarTransformer3D {
             .forward(&t_flat, DType::F32)?
             .reshape((b, n_t, self.cfg.adaln_tembed_dim))?;
 
-        // 3. Caption embedding (no encoder_attention_mask in this scope —
-        //    matches base DiT's strict-mode assumption).
-        let y4 = self.y_embedder.forward(encoder_hidden_states)?;
+        // 3. Caption embedding, with optional `text_tokens_zero_pad`
+        //    masking of padded positions. Mirrors the base DiT's
+        //    behavior in `src/modules/dit.rs:198-248`.
+        let (_, _, m, _) = encoder_hidden_states.dims4()?;
+        let mut enc = encoder_hidden_states.clone();
+        if let Some(mask) = encoder_attention_mask {
+            let mask_dims = mask.dims();
+            if mask_dims != [b, m] {
+                candle_core::bail!(
+                    "encoder_attention_mask shape {:?} must be (B, M)=({b}, {m})",
+                    mask_dims
+                );
+            }
+            let seqlens = mask
+                .to_dtype(DType::F32)?
+                .sum(1)?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(|s| s as usize)
+                .collect::<Vec<_>>();
+            let uniform = seqlens.iter().all(|&s| s == seqlens[0]);
+            let all_full = seqlens.iter().all(|&s| s == m);
+
+            if !all_full {
+                if !self.cfg.text_tokens_zero_pad {
+                    candle_core::bail!(
+                        "encoder_attention_mask indicates padded positions but text_tokens_zero_pad=false; \
+                         avatar DiT doesn't yet support variable-length cross-attention without padding-by-zeroing. \
+                         valid seqlens={:?}, M={m}",
+                        seqlens
+                    );
+                }
+                if !uniform {
+                    candle_core::bail!(
+                        "encoder_attention_mask has non-uniform seqlens {:?}; \
+                         avatar DiT requires uniform conditioning length per batch element",
+                        seqlens
+                    );
+                }
+                // Zero out padded positions in encoder_hidden_states.
+                // mask: (B, M) → (B, 1, M, 1) broadcast across the (B,1,M,C) input.
+                let mask_b = mask
+                    .to_dtype(DType::F32)?
+                    .unsqueeze(1)?
+                    .unsqueeze(D::Minus1)?;
+                let enc_f32 = enc.to_dtype(DType::F32)?.broadcast_mul(&mask_b)?;
+                enc = enc_f32.to_dtype(encoder_hidden_states.dtype())?;
+            }
+        }
+        let y4 = self.y_embedder.forward(&enc)?;
         let y = y4.squeeze(1)?;
 
         // 4. Block stack.
@@ -381,8 +451,3 @@ fn unpatchify(
     x.reshape(&[b, c_out, n_t * p_t, n_h * p_h, n_w * p_w][..])
 }
 
-// Quiet the unused-import warnings on builds where D is only conditional.
-#[allow(dead_code)]
-fn _imports_marker() {
-    let _ = D::Minus1;
-}

@@ -76,6 +76,7 @@ fn denoise_at2v_3_steps_smoke() {
         audio_prenorm: false,
         class_range: 24,
         class_interval: 4,
+        text_tokens_zero_pad: true,
     };
     let dit = LongCatVideoAvatarTransformer3D::new(cfg, vb_from(&fix))
         .expect("LongCatVideoAvatarTransformer3D::new");
@@ -105,6 +106,8 @@ fn denoise_at2v_3_steps_smoke() {
         &initial_latents,
         &prompt_embeds_cat,
         neg_embeds,
+        None,
+        None,
         &audio_embs_cat,
         &audio_uncond,
         4.0,
@@ -157,6 +160,7 @@ fn denoise_ai2v_3_steps_smoke() {
         audio_prenorm: false,
         class_range: 24,
         class_interval: 4,
+        text_tokens_zero_pad: true,
     };
     let dit = LongCatVideoAvatarTransformer3D::new(cfg, vb_from(&fix))
         .expect("LongCatVideoAvatarTransformer3D::new");
@@ -193,6 +197,8 @@ fn denoise_ai2v_3_steps_smoke() {
         &initial_latents,
         &prompt_embeds_cat,
         neg_embeds,
+        None,
+        None,
         &audio_embs_cat,
         &audio_uncond,
         4.0,
@@ -265,6 +271,7 @@ fn denoise_avc_3_steps_smoke_two_cond_latents() {
         audio_prenorm: false,
         class_range: 24,
         class_interval: 4,
+        text_tokens_zero_pad: true,
     };
     let dit = LongCatVideoAvatarTransformer3D::new(cfg, vb_from(&fix))
         .expect("LongCatVideoAvatarTransformer3D::new");
@@ -317,6 +324,8 @@ fn denoise_avc_3_steps_smoke_two_cond_latents() {
         &initial_latents,
         &prompt_embeds_cat,
         neg_embeds,
+        None,
+        None,
         &audio_embs_cat,
         &audio_uncond,
         4.0,

@@ -56,12 +56,13 @@ fn t2v_h32_d2_b1_t2_y4_x4() {
         audio_prenorm: false,
         class_range: 24,
         class_interval: 4,
+        text_tokens_zero_pad: true,
     };
     let model = LongCatVideoAvatarTransformer3D::new(cfg, vb_from(&fix))
         .expect("LongCatVideoAvatarTransformer3D::new");
     let got = model
         .forward_with_audio_hidden_states(
-            &fix["in_x"], &fix["in_timestep"], &fix["in_enc"], &fix["in_audio_hidden"],
+            &fix["in_x"], &fix["in_timestep"], &fix["in_enc"], None, &fix["in_audio_hidden"],
         )
         .expect("avatar dit forward");
     // Two full avatar blocks + final layer adds up to ~2k fp32 ops per

@@ -34,13 +34,13 @@
 //! Two model forwards per step (vs. one for t2v), but uses a flat CFG
 //! mix rather than CFG-Zero's optimized_scale.
 //!
-//! **Known scope gap (mirrors the existing avatar DiT limitation):**
-//! `LongCatVideoAvatarTransformer3D::forward` currently ignores
-//! encoder attention masks (`src/modules/avatar/dit.rs:331` — "matches
-//! base DiT's strict-mode assumption"). The orchestrator accepts mask
-//! params for forward compatibility but cannot yet thread them through
-//! the DiT. Same gap as the t2v path had until the encoder_attention_
-//! mask plumbing landed there.
+//! **Encoder-attention-mask plumbing:** the avatar DiT now consumes
+//! `encoder_attention_mask` with the same `text_tokens_zero_pad`
+//! semantics as the base DiT (see `src/modules/avatar/dit.rs`). The
+//! at2v/ai2v/avc orchestrators thread the per-batch (B, M) masks
+//! through to both branches of the dual-CFG pair (positive masks ride
+//! with positive prompt, negative masks with negative prompt). Pass
+//! `None` for both to fall back to "all-tokens-valid" behavior.
 
 use candle_core::{DType, Device, Result, Tensor};
 use tracing::{debug, info_span};
@@ -106,15 +106,12 @@ pub fn generate_at2v_with_embeds(
             batch_size
         );
     }
-    // Until the avatar DiT grows mask support, refuse to silently drop
-    // a mask a caller asked us to apply. Allowing both to be None keeps
-    // the public API forward-compatible with the t2v signature.
-    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+    // Both masks must be either both-Some or both-None; mixed isn't
+    // meaningful (the dual-CFG forward concatenates them along batch).
+    if prompt_attention_mask.is_some() != negative_prompt_attention_mask.is_some() {
         candle_core::bail!(
-            "generate_at2v_with_embeds: prompt_attention_mask / \
-             negative_prompt_attention_mask not yet threaded through \
-             LongCatVideoAvatarTransformer3D (see module docstring). \
-             Pass None for now."
+            "generate_at2v_with_embeds: prompt_attention_mask and \
+             negative_prompt_attention_mask must both be Some or both None"
         );
     }
 
@@ -146,6 +143,13 @@ pub fn generate_at2v_with_embeds(
     let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
     let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
 
+    // Doubled mask cat([neg, pos]) for the dual-batch DiT call; the
+    // unconditional second pass uses the negative mask alone.
+    let prompt_attention_mask_cat = match (prompt_attention_mask, negative_prompt_attention_mask) {
+        (Some(pos), Some(neg)) => Some(Tensor::cat(&[neg, pos], 0)?),
+        _ => None,
+    };
+
     let final_latents =
         denoise_at2v(
             dit,
@@ -153,6 +157,8 @@ pub fn generate_at2v_with_embeds(
             &latents,
             &prompt_embeds_cat,
             &neg_prompt_embeds_dit,
+            prompt_attention_mask_cat.as_ref(),
+            negative_prompt_attention_mask,
             &audio_embs_cat,
             &audio_uncond,
             text_guidance_scale,
@@ -175,6 +181,8 @@ pub fn denoise_at2v(
     initial_latents: &Tensor,
     prompt_embeds_cat: &Tensor,
     negative_prompt_embeds: &Tensor,
+    prompt_attention_mask_cat: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
     audio_embs_cat: &Tensor,
     audio_uncond: &Tensor,
     text_guidance_scale: f64,
@@ -212,6 +220,24 @@ pub fn denoise_at2v(
             b
         );
     }
+    if let Some(m) = prompt_attention_mask_cat {
+        if m.dim(0)? != 2 * b {
+            candle_core::bail!(
+                "prompt_attention_mask_cat batch must be 2*B={} but got {}",
+                2 * b,
+                m.dim(0)?
+            );
+        }
+    }
+    if let Some(m) = negative_prompt_attention_mask {
+        if m.dim(0)? != b {
+            candle_core::bail!(
+                "negative_prompt_attention_mask batch must be B={} but got {}",
+                b,
+                m.dim(0)?
+            );
+        }
+    }
 
     let mut latents = initial_latents.clone();
 
@@ -222,7 +248,13 @@ pub fn denoise_at2v(
         let latent_2b = Tensor::cat(&[&latents, &latents], 0)?.to_dtype(dit_dtype)?;
         let t_2b =
             Tensor::from_vec(vec![t; 2 * b], (2 * b,), latents.device())?.to_dtype(dit_dtype)?;
-        let noise_2b = dit.forward(&latent_2b, &t_2b, prompt_embeds_cat, audio_embs_cat)?;
+        let noise_2b = dit.forward(
+            &latent_2b,
+            &t_2b,
+            prompt_embeds_cat,
+            prompt_attention_mask_cat,
+            audio_embs_cat,
+        )?;
         let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
         let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
 
@@ -230,7 +262,13 @@ pub fn denoise_at2v(
         let latent_b = latents.to_dtype(dit_dtype)?;
         let t_b = Tensor::from_vec(vec![t; b], (b,), latents.device())?.to_dtype(dit_dtype)?;
         let n_uncond = dit
-            .forward(&latent_b, &t_b, negative_prompt_embeds, audio_uncond)?
+            .forward(
+                &latent_b,
+                &t_b,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                audio_uncond,
+            )?
             .to_dtype(DType::F32)?;
 
         // Dual-CFG mix:
@@ -313,11 +351,10 @@ pub fn generate_ai2v_with_embeds(
             batch_size
         );
     }
-    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+    if prompt_attention_mask.is_some() != negative_prompt_attention_mask.is_some() {
         candle_core::bail!(
-            "generate_ai2v_with_embeds: prompt_attention_mask / \
-             negative_prompt_attention_mask not yet threaded through \
-             LongCatVideoAvatarTransformer3D. Pass None for now."
+            "generate_ai2v_with_embeds: prompt_attention_mask and \
+             negative_prompt_attention_mask must both be Some or both None"
         );
     }
 
@@ -397,12 +434,21 @@ pub fn generate_ai2v_with_embeds(
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
 
+    // Doubled mask for the dual-batch DiT call (same shape contract
+    // as at2v).
+    let prompt_attention_mask_cat = match (prompt_attention_mask, negative_prompt_attention_mask) {
+        (Some(pos), Some(neg)) => Some(Tensor::cat(&[neg, pos], 0)?),
+        _ => None,
+    };
+
     let final_latents = denoise_ai2v(
         dit,
         scheduler,
         &latents,
         &prompt_embeds_cat,
         &neg_prompt_embeds_dit,
+        prompt_attention_mask_cat.as_ref(),
+        negative_prompt_attention_mask,
         &audio_embs_cat,
         &audio_uncond,
         text_guidance_scale,
@@ -429,6 +475,8 @@ pub fn denoise_ai2v(
     initial_latents: &Tensor,
     prompt_embeds_cat: &Tensor,
     negative_prompt_embeds: &Tensor,
+    prompt_attention_mask_cat: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
     audio_embs_cat: &Tensor,
     audio_uncond: &Tensor,
     text_guidance_scale: f64,
@@ -463,6 +511,24 @@ pub fn denoise_ai2v(
             "denoise_ai2v: batch dim contract broken (B={b}; cat-embeds need 2B, single-embeds need B)"
         );
     }
+    if let Some(m) = prompt_attention_mask_cat {
+        if m.dim(0)? != 2 * b {
+            candle_core::bail!(
+                "denoise_ai2v: prompt_attention_mask_cat batch must be 2*B={} but got {}",
+                2 * b,
+                m.dim(0)?
+            );
+        }
+    }
+    if let Some(m) = negative_prompt_attention_mask {
+        if m.dim(0)? != b {
+            candle_core::bail!(
+                "denoise_ai2v: negative_prompt_attention_mask batch must be B={} but got {}",
+                b,
+                m.dim(0)?
+            );
+        }
+    }
 
     // Build the (n_t,) zero-cond mask once: 0 for j < num_cond_latents,
     // 1 elsewhere. Used to construct rank-2 timesteps cheaply.
@@ -482,7 +548,13 @@ pub fn denoise_ai2v(
         // Per-frame timestep (2B, N_t), zeroed for the first num_cond_latents columns.
         let t_per_frame_2b = (Tensor::ones((2 * b, n_t), dit_dtype, latents.device())? * t as f64)?;
         let t_per_frame_2b = t_per_frame_2b.broadcast_mul(&zero_mask)?;
-        let noise_2b = dit.forward(&latent_2b, &t_per_frame_2b, prompt_embeds_cat, audio_embs_cat)?;
+        let noise_2b = dit.forward(
+            &latent_2b,
+            &t_per_frame_2b,
+            prompt_embeds_cat,
+            prompt_attention_mask_cat,
+            audio_embs_cat,
+        )?;
         let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
         let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
 
@@ -491,7 +563,13 @@ pub fn denoise_ai2v(
         let t_per_frame_b = (Tensor::ones((b, n_t), dit_dtype, latents.device())? * t as f64)?;
         let t_per_frame_b = t_per_frame_b.broadcast_mul(&zero_mask)?;
         let n_uncond = dit
-            .forward(&latent_b, &t_per_frame_b, negative_prompt_embeds, audio_uncond)?
+            .forward(
+                &latent_b,
+                &t_per_frame_b,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                audio_uncond,
+            )?
             .to_dtype(DType::F32)?;
 
         // Dual-CFG mix (identical to at2v).
@@ -608,11 +686,10 @@ pub fn generate_avc_with_embeds(
             cfg.vae_scale_temporal
         );
     }
-    if prompt_attention_mask.is_some() || negative_prompt_attention_mask.is_some() {
+    if prompt_attention_mask.is_some() != negative_prompt_attention_mask.is_some() {
         candle_core::bail!(
-            "generate_avc_with_embeds: prompt_attention_mask / \
-             negative_prompt_attention_mask not yet threaded through \
-             LongCatVideoAvatarTransformer3D. Pass None for now."
+            "generate_avc_with_embeds: prompt_attention_mask and \
+             negative_prompt_attention_mask must both be Some or both None"
         );
     }
 
@@ -688,6 +765,13 @@ pub fn generate_avc_with_embeds(
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
 
+    // Doubled mask for the dual-batch DiT call (same shape contract
+    // as at2v/ai2v).
+    let prompt_attention_mask_cat = match (prompt_attention_mask, negative_prompt_attention_mask) {
+        (Some(pos), Some(neg)) => Some(Tensor::cat(&[neg, pos], 0)?),
+        _ => None,
+    };
+
     // 5. Reuse `denoise_ai2v` — it's already the generic
     //    "pin first num_cond_latents frames, dual-CFG, only step trailing"
     //    loop. avc is just ai2v with num_cond_latents > 1.
@@ -697,6 +781,8 @@ pub fn generate_avc_with_embeds(
         &latents,
         &prompt_embeds_cat,
         &neg_prompt_embeds_dit,
+        prompt_attention_mask_cat.as_ref(),
+        negative_prompt_attention_mask,
         &audio_embs_cat,
         &audio_uncond,
         text_guidance_scale,
