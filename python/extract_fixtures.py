@@ -1505,6 +1505,56 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_attention():
+    """The avatar `Attention` class adds branches for multitalk, BSA, kv_cache,
+    and reference-image conditioning. None of those fire on the text-to-video
+    path (num_cond_latents=None, ref_target_masks=None, return_kv=False), so
+    the math should be identical to the base `attention.Attention`. This
+    fixture pins that down: a vanilla forward through avatar.Attention with
+    matching state-dict shape to the base, and we expect the base Rust
+    `Attention` to reproduce the output."""
+    from longcat_video.modules.avatar.attention import Attention as AvatarAttention
+
+    print("[avatar_attention]")
+    cases = [
+        # (dim, num_heads, B, T, H, W)
+        (64, 4, 1, 2, 4, 4),
+        (128, 8, 1, 2, 4, 4),
+    ]
+    for dim, num_heads, b, t, h, w in cases:
+        _set_seed(dim * 100 + num_heads * 10 + b + t + h + w)
+        attn = AvatarAttention(
+            dim=dim,
+            num_heads=num_heads,
+            enable_flashattn3=False,
+            enable_flashattn2=False,
+            enable_xformers=True,  # stubbed to torch SDPA
+            enable_bsa=False,
+            bsa_params=None,
+            cp_split_hw=[1, 1],  # avatar rope_3d unconditionally subscripts this
+        ).eval()
+        with torch.no_grad():
+            for p in attn.parameters():
+                p.copy_(torch.randn_like(p) * 0.1)
+        x = torch.randn(b, t * h * w, dim, dtype=torch.float32)
+        with torch.no_grad():
+            # Text-to-video, no multitalk: returns (x, x_ref_attn_map=None).
+            y, ref_map = attn(x, shape=(t, h, w))
+        assert ref_map is None, "ref_map should be None on the t2v path"
+
+        tensors = _save_state_dict("attn", attn, {
+            "in_x": x,
+            "out_y": y.float(),
+            "meta_dim": _i64(dim),
+            "meta_num_heads": _i64(num_heads),
+            "meta_grid": _i64(t, h, w),
+        })
+        _save(
+            f"avatar_attention/t2v_d{dim}_h{num_heads}_t{t}_y{h}_x{w}",
+            tensors,
+        )
+
+
 def extract_avatar_single_stream_attn():
     from longcat_video.modules.avatar.attention import SingleStreamAttention
 
@@ -1617,6 +1667,7 @@ LAYERS = {
     "vae_pipeline": extract_vae_encoder_decoder,
     "autoencoder": extract_autoencoder,
     "avatar_rope_1d": extract_avatar_rope_1d,
+    "avatar_attention": extract_avatar_attention,
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
 }
 
