@@ -8,4 +8,5 @@
 //! and latent decoding (VAE decode → frames → mp4). Those wrap this
 //! core loop rather than replacing it.
 
+pub mod audio_to_video;
 pub mod text_to_video;

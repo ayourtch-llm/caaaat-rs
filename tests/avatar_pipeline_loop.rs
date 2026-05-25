@@ -1,0 +1,121 @@
+//! Smoke test for the avatar (`generate_at2v`) inner denoise loop.
+//!
+//! Reuses the tiny avatar DiT from `avatar_dit_full/` (random init,
+//! 2 layers, hidden=32) as a black-box generator, runs 3 dual-CFG
+//! denoise steps via `denoise_at2v`, and asserts:
+//!   * Output preserves the input latent shape.
+//!   * No NaNs or +/- inf in the trajectory.
+//!
+//! Not a numerical-parity test — the Python avatar pipeline contains
+//! VAE encode/decode + audio feature extraction, and we're testing the
+//! loop in isolation. The point is to validate the dual-CFG mix runs
+//! without shape/dtype errors against a real (tiny) avatar model.
+
+mod common;
+
+use std::collections::HashMap;
+
+use caaaat_rs::modules::avatar::dit::{
+    LongCatAvatarDitConfig, LongCatVideoAvatarTransformer3D,
+};
+use caaaat_rs::modules::scheduler::FlowMatchEulerDiscreteScheduler;
+use caaaat_rs::pipeline::audio_to_video::denoise_at2v;
+use candle_core::{DType, Device, Tensor};
+use candle_nn::VarBuilder;
+use common::load_fixture;
+
+const HINT: &str = "run `tmp/venv/bin/python python/extract_fixtures.py \
+                    avatar_dit_full` from the project root";
+
+fn vb_from(fix: &HashMap<String, Tensor>) -> VarBuilder<'static> {
+    VarBuilder::from_tensors(fix.clone(), DType::F32, &Device::Cpu).pp("weight")
+}
+
+fn read_scalar(t: &Tensor) -> usize {
+    t.to_vec1::<i64>().expect("i64[1]")[0] as usize
+}
+
+fn tensor_has_nan_or_inf(t: &Tensor) -> bool {
+    let flat = t
+        .to_dtype(DType::F32)
+        .expect("to_f32")
+        .flatten_all()
+        .expect("flatten")
+        .to_vec1::<f32>()
+        .expect("vec1");
+    flat.iter().any(|x| !x.is_finite())
+}
+
+#[test]
+fn denoise_at2v_3_steps_smoke() {
+    let rel = "avatar_dit_full/t2v_h32_d2_b1_t2_y4_x4_taudio5";
+    let Some(fix) = load_fixture(rel) else {
+        eprintln!("skipping {rel}: fixture missing — {HINT}");
+        return;
+    };
+    let device = Device::Cpu;
+
+    let cfg = LongCatAvatarDitConfig {
+        in_channels: 16,
+        out_channels: 16,
+        hidden_size: read_scalar(&fix["meta_hidden"]),
+        depth: read_scalar(&fix["meta_depth"]),
+        num_heads: read_scalar(&fix["meta_num_heads"]),
+        caption_channels: read_scalar(&fix["meta_caption_ch"]),
+        mlp_ratio: read_scalar(&fix["meta_mlp_ratio"]),
+        adaln_tembed_dim: read_scalar(&fix["meta_adaln_dim"]),
+        frequency_embedding_size: 128,
+        patch_size: (1, 2, 2),
+        audio_window: read_scalar(&fix["meta_audio_window"]),
+        audio_block: read_scalar(&fix["meta_audio_block"]),
+        audio_channel: read_scalar(&fix["meta_audio_channel"]),
+        intermediate_dim: read_scalar(&fix["meta_intermediate_dim"]),
+        output_dim: read_scalar(&fix["meta_output_dim"]),
+        context_tokens: read_scalar(&fix["meta_context_tokens"]),
+        vae_scale: read_scalar(&fix["meta_vae_scale"]),
+        audio_prenorm: false,
+        class_range: 24,
+        class_interval: 4,
+    };
+    let dit = LongCatVideoAvatarTransformer3D::new(cfg, vb_from(&fix))
+        .expect("LongCatVideoAvatarTransformer3D::new");
+
+    // Reuse fixture inputs (single-batch, tiny shapes) for the loop's
+    // boundary tensors. The same in_enc serves as both positive and
+    // negative prompt embeds; the audio_embs is reused for the
+    // cond branch, with a zeros_like for the fully-uncond branch.
+    let pos_embeds = &fix["in_enc"];
+    let neg_embeds = &fix["in_enc"];
+    let prompt_embeds_cat = Tensor::cat(&[neg_embeds, pos_embeds], 0).expect("cat embeds");
+
+    let audio_embs = &fix["in_audio_embs"];
+    let audio_embs_cat = Tensor::cat(&[audio_embs, audio_embs], 0).expect("cat audio");
+    let audio_uncond = audio_embs.zeros_like().expect("zeros audio");
+
+    let initial_latents = fix["in_x"].clone();
+    let mut scheduler =
+        FlowMatchEulerDiscreteScheduler::new(7.0, 1000, &device).expect("scheduler::new");
+    scheduler
+        .set_timesteps(3, None, &device)
+        .expect("set_timesteps");
+
+    let out = denoise_at2v(
+        &dit,
+        &mut scheduler,
+        &initial_latents,
+        &prompt_embeds_cat,
+        neg_embeds,
+        &audio_embs_cat,
+        &audio_uncond,
+        4.0,
+        4.0,
+        DType::F32,
+    )
+    .expect("denoise_at2v");
+
+    assert_eq!(out.dims(), initial_latents.dims());
+    assert!(
+        !tensor_has_nan_or_inf(&out),
+        "denoise_at2v produced NaN/Inf"
+    );
+}
