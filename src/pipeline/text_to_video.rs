@@ -14,6 +14,8 @@ use tracing::{debug, info_span};
 
 use crate::modules::dit::LongCatVideoTransformer3D;
 use crate::modules::scheduler::FlowMatchEulerDiscreteScheduler;
+use crate::modules::vae::encoder_decoder::AutoencoderKLWan;
+use crate::modules::vae::gaussian::denormalize_latents;
 
 /// Latent tensor shape for a t2v request.
 ///
@@ -81,6 +83,46 @@ pub fn prepare_t2v_latents(
         vae_scale_spatial,
     );
     Tensor::randn(0.0_f32, 1.0_f32, shape, device)
+}
+
+/// Final frame postprocess applied after VAE decode. Mirrors
+/// `VideoProcessor.postprocess_video` (with the inner `VaeImageProcessor.postprocess`):
+///
+///   denormalize_image: clamp(x * 0.5 + 0.5, 0, 1)         # [-1,1] → [0,1]
+///   permute (B, C, T, H, W) → (B, T, H, W, C)             # numpy layout
+///
+/// Returns an fp32 tensor in [0, 1] of shape `(B, T, H, W, C)`. The
+/// upstream's final `.cpu().numpy()` is the caller's responsibility.
+pub fn frames_postprocess(video: &Tensor) -> Result<Tensor> {
+    let (b, c, t_f, h, w) = video.dims5()?;
+    let scaled = video.to_dtype(DType::F32)?;
+    let scaled = ((scaled * 0.5_f64)? + 0.5_f64)?;
+    let clamped = scaled.clamp(0.0_f64, 1.0_f64)?;
+    // (B, C, T, H, W) -> (B, T, H, W, C)
+    let permuted = clamped.permute((0, 2, 3, 4, 1))?;
+    debug!(
+        "frames_postprocess: ({b},{c},{t_f},{h},{w}) -> ({b},{t_f},{h},{w},{c})",
+        b = b
+    );
+    permuted.contiguous()
+}
+
+/// End-to-end VAE decode for a t2v latent tensor: denormalize → VAE.decode
+/// → frames_postprocess. Mirrors the post-loop block in `generate_t2v`:
+///
+///   latents = latents.to(vae.dtype)
+///   latents = denormalize_latents(latents)
+///   output = vae.decode(latents)
+///   output = video_processor.postprocess_video(output)
+pub fn decode_video(
+    vae: &AutoencoderKLWan,
+    latents: &Tensor,
+    latents_mean: &[f32],
+    latents_std: &[f32],
+) -> Result<Tensor> {
+    let denorm = denormalize_latents(latents, latents_mean, latents_std)?;
+    let video = vae.decode(&denorm)?;
+    frames_postprocess(&video)
 }
 
 /// Production t2v inner loop: matches the Python pipeline's
