@@ -138,8 +138,97 @@ def extract_rope_3d() -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# scheduler (FlowMatchEulerDiscreteScheduler)
+# ---------------------------------------------------------------------------
+
+
+def extract_scheduler() -> None:
+    from longcat_video.modules.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+
+    print("[scheduler]")
+
+    # LongCat's scheduler config: shift=7.0, use_dynamic_shifting=False,
+    # invert_sigmas=False, time_shift_type=linear. All sigma-conversion paths
+    # off. Match that exactly.
+    def make_scheduler():
+        return FlowMatchEulerDiscreteScheduler(
+            num_train_timesteps=1000,
+            shift=7.0,
+            use_dynamic_shifting=False,
+            invert_sigmas=False,
+            time_shift_type="linear",
+        )
+
+    # set_timesteps — record the schedule it produces at several step counts.
+    for n_steps in [4, 16, 50]:
+        sch = make_scheduler()
+        sch.set_timesteps(n_steps)
+        _save(
+            f"scheduler/set_timesteps_n{n_steps}",
+            {
+                "out_timesteps": sch.timesteps.float(),
+                "out_sigmas": sch.sigmas.float(),
+                "meta_n_steps": _i64(n_steps),
+            },
+        )
+
+    # set_timesteps with a custom sigma list (matches the pipeline's
+    # `sigmas=sigmas, device=device` calling pattern).
+    custom_sigmas = [1.0, 0.75, 0.5, 0.25, 0.1, 0.0]
+    n_custom = len(custom_sigmas) - 1  # the last one (0.0) gets appended; n_steps excludes it
+    sch = make_scheduler()
+    # diffusers' set_timesteps interprets the passed sigmas as one-per-step
+    # (no terminal); pass the first n_custom entries.
+    sch.set_timesteps(n_custom, sigmas=custom_sigmas[:n_custom])
+    _save(
+        "scheduler/set_timesteps_custom",
+        {
+            "in_sigmas": torch.tensor(custom_sigmas[:n_custom], dtype=torch.float32),
+            "out_timesteps": sch.timesteps.float(),
+            "out_sigmas": sch.sigmas.float(),
+            "meta_n_steps": _i64(n_custom),
+        },
+    )
+
+    # step — run a full denoising loop on a tiny random sample with random
+    # "model outputs" each step; record every (sample_in, model_out, t, sample_out).
+    _set_seed(42)
+    n_steps = 8
+    sch = make_scheduler()
+    sch.set_timesteps(n_steps)
+    sample = torch.randn(2, 4, 8, 8, dtype=torch.float32)  # (B, C, H, W) shape doesn't matter
+    samples_in: list[torch.Tensor] = []
+    model_outs: list[torch.Tensor] = []
+    timesteps_used: list[torch.Tensor] = []
+    samples_out: list[torch.Tensor] = []
+    for t in sch.timesteps:
+        model_out = torch.randn_like(sample)
+        samples_in.append(sample.clone())
+        model_outs.append(model_out.clone())
+        timesteps_used.append(t.clone())
+        sample = sch.step(model_out, t, sample, return_dict=False)[0]
+        samples_out.append(sample.clone())
+    # Stack across the step dim as the leading dim so we can index easily in Rust.
+    _save(
+        f"scheduler/step_loop_n{n_steps}",
+        {
+            "in_samples": torch.stack(samples_in, dim=0),
+            "in_model_outs": torch.stack(model_outs, dim=0),
+            "in_timesteps": torch.stack(timesteps_used, dim=0).float(),
+            "out_samples": torch.stack(samples_out, dim=0),
+            "out_sigmas": sch.sigmas.float(),
+            "out_timesteps": sch.timesteps.float(),
+            "meta_n_steps": _i64(n_steps),
+        },
+    )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
+    "scheduler": extract_scheduler,
 }
 
 
