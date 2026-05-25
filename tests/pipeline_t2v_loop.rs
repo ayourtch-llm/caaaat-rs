@@ -64,6 +64,8 @@ fn pipeline_t2v_loop_cfg_zero_tiny() {
         &mut scheduler,
         &fix["in_initial_latents"],
         &fix["in_prompt_embeds_cat"],
+        None,  // no encoder_attention_mask in this fixture
+        false, // text_tokens_zero_pad=False for the t2v config
         guidance_scale,
         DType::F32,
     )

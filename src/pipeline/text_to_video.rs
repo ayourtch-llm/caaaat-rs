@@ -137,6 +137,9 @@ pub fn generate_t2v_with_embeds(
     scheduler: &mut FlowMatchEulerDiscreteScheduler,
     prompt_embeds: &Tensor,
     negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    text_tokens_zero_pad: bool,
     height: usize,
     width: usize,
     num_frames: usize,
@@ -178,6 +181,18 @@ pub fn generate_t2v_with_embeds(
 
     // 3. Concatenate [negative, positive] for CFG along dim 0.
     let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?;
+    // Both masks must be supplied together (or neither). Matches the
+    // Python pipeline's `prompt_attention_mask = torch.cat([neg, pos])`.
+    let mask_cat = match (prompt_attention_mask, negative_prompt_attention_mask) {
+        (Some(p), Some(n)) => Some(Tensor::cat(&[n, p], 0)?),
+        (None, None) => None,
+        _ => {
+            candle_core::bail!(
+                "generate_t2v_with_embeds: prompt_attention_mask and \
+                 negative_prompt_attention_mask must both be Some or both be None"
+            )
+        }
+    };
 
     // 4. Denoise (production CFG-Zero + sign-flip loop).
     let trajectory = denoise_t2v(
@@ -185,6 +200,8 @@ pub fn generate_t2v_with_embeds(
         scheduler,
         &latents,
         &prompt_embeds_cat,
+        mask_cat.as_ref(),
+        text_tokens_zero_pad,
         guidance_scale,
         dit_dtype,
     )?;
@@ -273,6 +290,8 @@ pub fn denoise_t2v(
     scheduler: &mut FlowMatchEulerDiscreteScheduler,
     initial_latents: &Tensor,
     prompt_embeds_cat: &Tensor,
+    encoder_attention_mask_cat: Option<&Tensor>,
+    text_tokens_zero_pad: bool,
     guidance_scale: f64,
     dit_dtype: DType,
 ) -> Result<Vec<Tensor>> {
@@ -318,8 +337,8 @@ pub fn denoise_t2v(
             &latent_input,
             &t_batch,
             &prompt_embeds_cat,
-            None,  // no encoder_attention_mask
-            false, // no text_tokens_zero_pad
+            encoder_attention_mask_cat,
+            text_tokens_zero_pad,
         )?;
 
         // 4. Chunk(2) along dim 0 -> (uncond, cond).
