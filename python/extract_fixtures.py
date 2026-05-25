@@ -52,9 +52,15 @@ def _stub_heavy_avatar_imports() -> None:
     them under the stub."""
     import types
 
+    import importlib.machinery
+
     def _make_stub(fq_name: str, **attrs):
         m = types.ModuleType(fq_name)
         m.__path__ = []  # treat as a package
+        # diffusers.utils.import_utils does `importlib.util.find_spec("xformers")`
+        # and barfs if __spec__ is None. Attach a synthetic spec so the
+        # discovery probes succeed.
+        m.__spec__ = importlib.machinery.ModuleSpec(fq_name, loader=None)
         for k, v in attrs.items():
             setattr(m, k, v)
         return m
@@ -1505,6 +1511,59 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_avatar_audio_proj():
+    from longcat_video.modules.avatar.blocks import AudioProjModel
+
+    print("[avatar_audio_proj]")
+    # Match the avatar checkpoint shape ratios at a smaller scale:
+    #   seq_len=5, seq_len_vf=8, blocks=5, channels=1280,
+    #   intermediate_dim=512, output_dim=768, context_tokens=32.
+    # Here we shrink dims by 8-16x for fast fixtures but keep all relative
+    # divisibility intact.
+    cases = [
+        # (seq_len, seq_len_vf, blocks, channels, intermediate, output, context_tokens, B, F1, F2)
+        (5, 8, 5, 16, 32, 24, 4, 1, 2, 3),
+        (3, 6, 4, 12, 24, 16, 2, 2, 1, 2),
+    ]
+    for sl, slvf, blk, ch, itd, od, ctk, b, f1, f2 in cases:
+        _set_seed(sl * 1000 + slvf * 100 + blk * 10 + ch + b + f1 + f2)
+        mod = AudioProjModel(
+            seq_len=sl,
+            seq_len_vf=slvf,
+            blocks=blk,
+            channels=ch,
+            intermediate_dim=itd,
+            output_dim=od,
+            context_tokens=ctk,
+            norm_output_audio=True,
+        ).eval()
+        with torch.no_grad():
+            for p in mod.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        # Inputs match the forward's "bz f w b c" expectation.
+        audio_embeds = torch.randn(b, f1, sl, blk, ch, dtype=torch.float32)
+        audio_embeds_vf = torch.randn(b, f2, slvf, blk, ch, dtype=torch.float32)
+        with torch.no_grad():
+            out = mod(audio_embeds, audio_embeds_vf)
+        tensors = _save_state_dict("mod", mod, {
+            "in_audio": audio_embeds,
+            "in_audio_vf": audio_embeds_vf,
+            "out_y": out.float(),
+            "meta_seq_len": _i64(sl),
+            "meta_seq_len_vf": _i64(slvf),
+            "meta_blocks": _i64(blk),
+            "meta_channels": _i64(ch),
+            "meta_intermediate": _i64(itd),
+            "meta_output_dim": _i64(od),
+            "meta_context_tokens": _i64(ctk),
+            "meta_b_f1_f2": _i64(b, f1, f2),
+        })
+        _save(
+            f"avatar_audio_proj/forward_sl{sl}_slvf{slvf}_b{blk}_c{ch}_b{b}_f{f1}_{f2}",
+            tensors,
+        )
+
+
 def extract_avatar_attention():
     """The avatar `Attention` class adds branches for multitalk, BSA, kv_cache,
     and reference-image conditioning. None of those fire on the text-to-video
@@ -1668,6 +1727,7 @@ LAYERS = {
     "autoencoder": extract_autoencoder,
     "avatar_rope_1d": extract_avatar_rope_1d,
     "avatar_attention": extract_avatar_attention,
+    "avatar_audio_proj": extract_avatar_audio_proj,
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
 }
 

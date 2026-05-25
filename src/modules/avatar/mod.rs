@@ -17,9 +17,13 @@
 //! Layered port:
 //!   - `rope_3d`: 1D RoPE (the avatar-specific positional helper used by
 //!     SingleStreamAttention).
-//!   - `attention`: audio cross-attention (`SingleStreamAttention`) and
-//!     the extended self-attention (TODO).
+//!   - `attention`: audio cross-attention (`SingleStreamAttention`).
+//!     The avatar's own `Attention` class reduces to the base
+//!     `super::super::attention::Attention` on the text-to-video path —
+//!     `tests/avatar_attention.rs` pins that.
+//!   - `blocks`: `AudioProjModel` and the avatar DiT block.
 //!   - (more to come)
 
 pub mod attention;
+pub mod blocks;
 pub mod rope_3d;
