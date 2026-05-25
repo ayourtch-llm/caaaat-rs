@@ -336,6 +336,21 @@ pub struct AutoencoderKLWan {
     pub decoder: WanDecoder3d,
     quant_conv: WanCausalConv3d,
     post_quant_conv: WanCausalConv3d,
+
+    /// Spatial tiling state. Mirrors the fields set by
+    /// `AutoencoderKLWan.enable_tiling()`. When `use_tiling=true` and
+    /// either dim of the input exceeds the corresponding `tile_*_min`,
+    /// `encode` / `decode` route to the tiled variants.
+    pub use_tiling: bool,
+    pub tile_sample_min_height: usize,
+    pub tile_sample_min_width: usize,
+    pub tile_sample_stride_height: usize,
+    pub tile_sample_stride_width: usize,
+    /// Spatial compression factor (`H_in / H_lat`). The upstream
+    /// `enable_tiling` divides tile metrics by this to get latent-side
+    /// tile metrics for `tiled_decode`. Defaults to the LongCat VAE's
+    /// factor of 8.
+    pub spatial_compression_ratio: usize,
 }
 
 impl AutoencoderKLWan {
@@ -385,7 +400,43 @@ impl AutoencoderKLWan {
             decoder,
             quant_conv,
             post_quant_conv,
+            // Defaults match Python's AutoencoderKLWan.__init__.
+            use_tiling: false,
+            tile_sample_min_height: 256,
+            tile_sample_min_width: 256,
+            tile_sample_stride_height: 192,
+            tile_sample_stride_width: 192,
+            spatial_compression_ratio: 8,
         })
+    }
+
+    /// Enable tiled VAE encode/decode. Mirrors
+    /// `AutoencoderKLWan.enable_tiling`. `None` for any field keeps
+    /// the current value.
+    pub fn enable_tiling(
+        &mut self,
+        tile_sample_min_height: Option<usize>,
+        tile_sample_min_width: Option<usize>,
+        tile_sample_stride_height: Option<usize>,
+        tile_sample_stride_width: Option<usize>,
+    ) {
+        self.use_tiling = true;
+        if let Some(v) = tile_sample_min_height {
+            self.tile_sample_min_height = v;
+        }
+        if let Some(v) = tile_sample_min_width {
+            self.tile_sample_min_width = v;
+        }
+        if let Some(v) = tile_sample_stride_height {
+            self.tile_sample_stride_height = v;
+        }
+        if let Some(v) = tile_sample_stride_width {
+            self.tile_sample_stride_width = v;
+        }
+    }
+
+    pub fn disable_tiling(&mut self) {
+        self.use_tiling = false;
     }
 
     /// Encode an input video `(B, C_in, T, H, W) → (B, 2*z_dim, T_lat, H_lat, W_lat)`.
@@ -398,6 +449,12 @@ impl AutoencoderKLWan {
             Some(p) if p > 1 => patchify(x, p)?,
             _ => x.clone(),
         };
+        let (_, _, _, height, width) = x.dims5()?;
+        if self.use_tiling
+            && (width > self.tile_sample_min_width || height > self.tile_sample_min_height)
+        {
+            return self.tiled_encode(&x);
+        }
         let (_, _, num_frame, _, _) = x.dims5()?;
         // Chunk pattern: 1 frame first, then 4-frame chunks.
         let iter_count = 1 + (num_frame.saturating_sub(1)).div_ceil(4);
@@ -426,6 +483,12 @@ impl AutoencoderKLWan {
     /// Decode latents `(B, z_dim, T_lat, H_lat, W_lat) → (B, C_out, T, H, W)`.
     /// Clamps the output to `[-1, 1]` to match the upstream postprocess.
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
+        let (_, _, _, lh, lw) = z.dims5()?;
+        let tile_latent_min_h = self.tile_sample_min_height / self.spatial_compression_ratio;
+        let tile_latent_min_w = self.tile_sample_min_width / self.spatial_compression_ratio;
+        if self.use_tiling && (lw > tile_latent_min_w || lh > tile_latent_min_h) {
+            return self.tiled_decode(z);
+        }
         let z = self.post_quant_conv.forward(z)?;
         let num_frame = z.dim(2)?;
         let n_slots = count_decoder_convs(&self.decoder);
@@ -447,6 +510,252 @@ impl AutoencoderKLWan {
             _ => out,
         };
         out.clamp(-1.0_f64, 1.0_f64)
+    }
+
+    /// Tiled spatial encode. Mirrors `AutoencoderKLWan.tiled_encode`:
+    /// split the (H, W) plane into overlapping `tile_sample_min × …`
+    /// tiles spaced by `tile_sample_stride`, encode each tile with its
+    /// own feat-cache (one full temporal-chunk loop per tile), then
+    /// linearly blend the latent-side overlaps and crop to the latent
+    /// extent corresponding to the original (H, W).
+    pub fn tiled_encode(&self, x: &Tensor) -> Result<Tensor> {
+        let (_b, _c_in, num_frame, height, width) = x.dims5()?;
+        let s = self.spatial_compression_ratio;
+        let latent_h = height / s;
+        let latent_w = width / s;
+
+        let tile_lat_min_h = self.tile_sample_min_height / s;
+        let tile_lat_min_w = self.tile_sample_min_width / s;
+        let tile_lat_stride_h = self.tile_sample_stride_height / s;
+        let tile_lat_stride_w = self.tile_sample_stride_width / s;
+        let blend_h = tile_lat_min_h - tile_lat_stride_h;
+        let blend_w = tile_lat_min_w - tile_lat_stride_w;
+
+        let n_slots = count_encoder_convs(&self.encoder);
+
+        // Process each (i, j) tile origin. Per tile, run the same
+        // temporal chunking pattern the non-tiled encode uses:
+        //   chunk0 = 1 frame, then 4-frame chunks until num_frame is
+        // covered.
+        let mut rows: Vec<Vec<Tensor>> = Vec::new();
+        let mut i = 0usize;
+        while i < height {
+            let mut row: Vec<Tensor> = Vec::new();
+            let mut j = 0usize;
+            while j < width {
+                let h_take = self.tile_sample_min_height.min(height - i);
+                let w_take = self.tile_sample_min_width.min(width - j);
+
+                let mut cache = FeatCache::new(n_slots);
+                let mut tile_out: Option<Tensor> = None;
+                let frame_range = 1 + num_frame.saturating_sub(1).div_ceil(4);
+                for k in 0..frame_range {
+                    cache.reset_idx();
+                    let chunk = if k == 0 {
+                        x.narrow(2, 0, 1)?
+                            .narrow(3, i, h_take)?
+                            .narrow(4, j, w_take)?
+                    } else {
+                        let start = 1 + 4 * (k - 1);
+                        let len = 4.min(num_frame - start);
+                        x.narrow(2, start, len)?
+                            .narrow(3, i, h_take)?
+                            .narrow(4, j, w_take)?
+                    };
+                    let y = self.encoder.forward(&chunk, Some(&mut cache))?;
+                    tile_out = Some(match tile_out {
+                        None => y,
+                        Some(prev) => Tensor::cat(&[&prev, &y], 2)?,
+                    });
+                }
+                let tile_latent = self
+                    .quant_conv
+                    .forward(&tile_out.expect("at least 1 chunk"))?;
+                row.push(tile_latent);
+
+                j += self.tile_sample_stride_width;
+            }
+            rows.push(row);
+            i += self.tile_sample_stride_height;
+        }
+
+        // Blend pass: each (i, j) tile blends with rows[i-1][j] above
+        // and row[j-1] to its left, then crops to (tile_lat_stride_h,
+        // tile_lat_stride_w) before concatenation.
+        let mut result_rows: Vec<Tensor> = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            let mut result_row: Vec<Tensor> = Vec::with_capacity(rows[i].len());
+            for j in 0..rows[i].len() {
+                let mut tile = rows[i][j].clone();
+                if i > 0 {
+                    tile = blend_v(&rows[i - 1][j], &tile, blend_h)?;
+                }
+                if j > 0 {
+                    let prev = result_row[j - 1].clone();
+                    // Match Python: `blend_h(row[j-1], tile, blend_w)` —
+                    // `row[j-1]` is the *pre-blend* tile from `rows[i][j-1]`.
+                    let _ = prev;
+                    tile = blend_h_overlap(&rows[i][j - 1], &tile, blend_w)?;
+                }
+                let (_, _, _, th, tw) = tile.dims5()?;
+                let crop_h = tile_lat_stride_h.min(th);
+                let crop_w = tile_lat_stride_w.min(tw);
+                let cropped = tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?;
+                result_row.push(cropped);
+            }
+            let row_cat = Tensor::cat(&result_row.iter().collect::<Vec<_>>(), 4)?;
+            result_rows.push(row_cat);
+        }
+        let full = Tensor::cat(&result_rows.iter().collect::<Vec<_>>(), 3)?;
+        // Crop to the expected latent extent.
+        let (_, _, _, fh, fw) = full.dims5()?;
+        let final_h = latent_h.min(fh);
+        let final_w = latent_w.min(fw);
+        full.narrow(3, 0, final_h)?.narrow(4, 0, final_w)
+    }
+
+    /// Tiled spatial decode. Mirrors `AutoencoderKLWan.tiled_decode`:
+    /// split the latent (H, W) plane into overlapping `tile_lat_min_*`
+    /// tiles spaced by `tile_lat_stride_*`, decode each via its own
+    /// feat-cache (one full per-frame loop per tile), then linearly
+    /// blend in sample-space along the overlap and crop to the sample
+    /// extent corresponding to the latent input.
+    pub fn tiled_decode(&self, z: &Tensor) -> Result<Tensor> {
+        let (_b, _c, num_frame, latent_h, latent_w) = z.dims5()?;
+        let s = self.spatial_compression_ratio;
+        let sample_h = latent_h * s;
+        let sample_w = latent_w * s;
+
+        let tile_lat_min_h = self.tile_sample_min_height / s;
+        let tile_lat_min_w = self.tile_sample_min_width / s;
+        let tile_lat_stride_h = self.tile_sample_stride_height / s;
+        let tile_lat_stride_w = self.tile_sample_stride_width / s;
+        let blend_h_sample = self.tile_sample_min_height - self.tile_sample_stride_height;
+        let blend_w_sample = self.tile_sample_min_width - self.tile_sample_stride_width;
+
+        let n_slots = count_decoder_convs(&self.decoder);
+
+        let mut rows: Vec<Vec<Tensor>> = Vec::new();
+        let mut i = 0usize;
+        while i < latent_h {
+            let mut row: Vec<Tensor> = Vec::new();
+            let mut j = 0usize;
+            while j < latent_w {
+                let h_take = tile_lat_min_h.min(latent_h - i);
+                let w_take = tile_lat_min_w.min(latent_w - j);
+                let mut cache = FeatCache::new(n_slots);
+                let mut tile_out: Option<Tensor> = None;
+                for k in 0..num_frame {
+                    cache.reset_idx();
+                    let frame = z
+                        .narrow(2, k, 1)?
+                        .narrow(3, i, h_take)?
+                        .narrow(4, j, w_take)?;
+                    let pq = self.post_quant_conv.forward(&frame)?;
+                    let y = self.decoder.forward(&pq, Some(&mut cache), k == 0)?;
+                    tile_out = Some(match tile_out {
+                        None => y,
+                        Some(prev) => Tensor::cat(&[&prev, &y], 2)?,
+                    });
+                }
+                row.push(tile_out.expect("at least 1 frame"));
+                j += tile_lat_stride_w;
+            }
+            rows.push(row);
+            i += tile_lat_stride_h;
+        }
+
+        // Blend in sample space (after decoder expansion).
+        let mut result_rows: Vec<Tensor> = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            let mut result_row: Vec<Tensor> = Vec::with_capacity(rows[i].len());
+            for j in 0..rows[i].len() {
+                let mut tile = rows[i][j].clone();
+                if i > 0 {
+                    tile = blend_v(&rows[i - 1][j], &tile, blend_h_sample)?;
+                }
+                if j > 0 {
+                    tile = blend_h_overlap(&rows[i][j - 1], &tile, blend_w_sample)?;
+                }
+                let (_, _, _, th, tw) = tile.dims5()?;
+                let crop_h = self.tile_sample_stride_height.min(th);
+                let crop_w = self.tile_sample_stride_width.min(tw);
+                let cropped = tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?;
+                result_row.push(cropped);
+            }
+            let row_cat = Tensor::cat(&result_row.iter().collect::<Vec<_>>(), 4)?;
+            result_rows.push(row_cat);
+        }
+        let full = Tensor::cat(&result_rows.iter().collect::<Vec<_>>(), 3)?;
+        let (_, _, _, fh, fw) = full.dims5()?;
+        let final_h = sample_h.min(fh);
+        let final_w = sample_w.min(fw);
+        let cropped = full.narrow(3, 0, final_h)?.narrow(4, 0, final_w)?;
+        cropped.clamp(-1.0_f64, 1.0_f64)
+    }
+}
+
+/// Linear blend along the height (`-2`) axis between the bottom
+/// `blend_extent` rows of `a` and the top `blend_extent` rows of `b`.
+/// Returns a tensor shaped like `b`. Mirrors `blend_v`:
+///
+///   for y in range(blend_extent):
+///       b[..., y, :] = a[..., -blend_extent + y, :] * (1 - y/blend_extent)
+///                    + b[..., y, :]               * (y / blend_extent)
+pub fn blend_v(a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
+    let (_, _, _, ah, _) = a.dims5()?;
+    let (_, _, _, bh, _) = b.dims5()?;
+    let be = blend_extent.min(ah).min(bh);
+    if be == 0 {
+        return Ok(b.clone());
+    }
+    let a_tail = a.narrow(3, ah - be, be)?;
+    let b_head = b.narrow(3, 0, be)?;
+    // Build per-row weight: w[y] = y / be — vectorized across the tile.
+    let weights: Vec<f32> = (0..be).map(|y| y as f32 / be as f32).collect();
+    let w = Tensor::from_vec(weights, (be,), a.device())?
+        .to_dtype(a.dtype())?
+        .reshape((1, 1, 1, be, 1))?;
+    let one_minus = Tensor::ones_like(&w)?.sub(&w)?;
+    let blended = a_tail.broadcast_mul(&one_minus)?.add(&b_head.broadcast_mul(&w)?)?;
+    // Stitch: blended ++ b[..., be:, :]
+    let b_rest = if bh > be {
+        Some(b.narrow(3, be, bh - be)?)
+    } else {
+        None
+    };
+    match b_rest {
+        Some(rest) => Tensor::cat(&[&blended, &rest], 3),
+        None => Ok(blended),
+    }
+}
+
+/// Linear blend along the width (`-1`) axis between the rightmost
+/// `blend_extent` columns of `a` and the leftmost `blend_extent`
+/// columns of `b`. Returns a tensor shaped like `b`. Mirrors `blend_h`.
+pub fn blend_h_overlap(a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
+    let (_, _, _, _, aw) = a.dims5()?;
+    let (_, _, _, _, bw) = b.dims5()?;
+    let be = blend_extent.min(aw).min(bw);
+    if be == 0 {
+        return Ok(b.clone());
+    }
+    let a_tail = a.narrow(4, aw - be, be)?;
+    let b_head = b.narrow(4, 0, be)?;
+    let weights: Vec<f32> = (0..be).map(|x| x as f32 / be as f32).collect();
+    let w = Tensor::from_vec(weights, (be,), a.device())?
+        .to_dtype(a.dtype())?
+        .reshape((1, 1, 1, 1, be))?;
+    let one_minus = Tensor::ones_like(&w)?.sub(&w)?;
+    let blended = a_tail.broadcast_mul(&one_minus)?.add(&b_head.broadcast_mul(&w)?)?;
+    let b_rest = if bw > be {
+        Some(b.narrow(4, be, bw - be)?)
+    } else {
+        None
+    };
+    match b_rest {
+        Some(rest) => Tensor::cat(&[&blended, &rest], 4),
+        None => Ok(blended),
     }
 }
 

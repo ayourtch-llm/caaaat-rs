@@ -2292,6 +2292,56 @@ def extract_pipeline_helpers():
         )
 
 
+def extract_vae_blend():
+    """Numerical parity for `blend_v` / `blend_h` (the spatial-tile
+    blend helpers used in `tiled_encode` / `tiled_decode`). Pure-Python
+    reference — no VAE weights needed.
+
+    The Python ops are in-place; this extractor reproduces them on a
+    fresh tensor so the saved `out_*` is the result after blending.
+    """
+    print("[vae_blend]")
+    cases = [
+        # (B, C, T, H, W, blend_extent, seed, axis)
+        (1, 4, 2, 8, 8, 3, 900, "v"),
+        (1, 4, 2, 8, 8, 3, 901, "h"),
+        (2, 6, 3, 12, 16, 4, 902, "v"),
+        (2, 6, 3, 12, 16, 4, 903, "h"),
+        # Edge: blend_extent equals dim — full overlap, ramp covers whole tile.
+        (1, 2, 1, 4, 4, 4, 904, "v"),
+        # Edge: blend_extent larger than dim — Python clamps via min().
+        (1, 2, 1, 4, 4, 8, 905, "h"),
+    ]
+    for b, c, t, h, w, be, seed, axis in cases:
+        _set_seed(seed)
+        a = torch.randn(b, c, t, h, w, dtype=torch.float32)
+        bt = torch.randn(b, c, t, h, w, dtype=torch.float32)
+        out = bt.clone()
+        if axis == "v":
+            be_eff = min(a.shape[-2], out.shape[-2], be)
+            for y in range(be_eff):
+                out[:, :, :, y, :] = (
+                    a[:, :, :, -be_eff + y, :] * (1 - y / be_eff)
+                    + out[:, :, :, y, :] * (y / be_eff)
+                )
+        else:  # "h"
+            be_eff = min(a.shape[-1], out.shape[-1], be)
+            for x in range(be_eff):
+                out[:, :, :, :, x] = (
+                    a[:, :, :, :, -be_eff + x] * (1 - x / be_eff)
+                    + out[:, :, :, :, x] * (x / be_eff)
+                )
+        _save(
+            f"vae_blend/{axis}_b{b}_c{c}_t{t}_h{h}_w{w}_be{be}",
+            {
+                "in_a": a.contiguous(),
+                "in_b": bt.contiguous(),
+                "out_blended": out.contiguous(),
+                "meta_blend_extent": _i64(be),
+            },
+        )
+
+
 def extract_tokenizer():
     """UMT5 tokenizer parity. Loads the real LongCat tokenizer.json (the
     same file the Rust `Umt5Tokenizer` will load) via the Python
@@ -2749,6 +2799,7 @@ LAYERS = {
     "pipeline_helpers": extract_pipeline_helpers,
     "pipeline_t2v_loop": extract_pipeline_t2v_loop,
     "tokenizer": extract_tokenizer,
+    "vae_blend": extract_vae_blend,
 }
 
 
