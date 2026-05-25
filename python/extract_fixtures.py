@@ -3074,6 +3074,52 @@ def extract_whisper_mel():
     _save("whisper_mel/extract_wav5s_seed7001", tensors)
 
 
+def extract_loudness_norm():
+    """ITU-R BS.1770-4 integrated loudness + the avatar pipeline's
+    `_loudness_norm` (skip-if-|L|>100, else scale to -23 LUFS).
+
+    Reference: pyloudnorm.Meter(rate, filter_class='K-weighting',
+    block_size=0.4, overlap=0.75) + pyloudnorm.normalize.loudness.
+    """
+    import numpy as np
+    import pyloudnorm as pyln
+
+    print("[loudness_norm]")
+    # (duration_s, seed) — picks a few typical-length mono clips.
+    cases = [
+        (2, 9000),
+        (5, 9001),
+        (10, 9002),
+    ]
+    rate = 16000
+    target_lufs = -23.0
+    for duration_s, seed in cases:
+        rng = np.random.default_rng(seed)
+        # Speech-like white noise (the integrated_loudness output isn't
+        # very sensitive to spectral content — what matters is the
+        # gating + K-weighting).
+        wav = (rng.standard_normal(rate * duration_s) * 0.1).astype(np.float32)
+
+        meter = pyln.Meter(rate, filter_class="K-weighting", block_size=0.4, overlap=0.75)
+        loudness = float(meter.integrated_loudness(wav.astype(np.float64)))
+        if abs(loudness) > 100:
+            normed = wav
+        else:
+            normed = pyln.normalize.loudness(wav.astype(np.float64), loudness, target_lufs)
+            normed = normed.astype(np.float32)
+
+        tensors = {
+            "in_wav": torch.from_numpy(wav).float().contiguous(),
+            "out_loudness": torch.tensor([loudness], dtype=torch.float64).contiguous(),
+            "out_normalized": torch.from_numpy(normed).float().contiguous(),
+            "meta_rate": _i64(rate),
+            "meta_duration_s": _i64(duration_s),
+            "meta_target_lufs_x1000": _i64(int(target_lufs * 1000)),
+        }
+        tag = f"d{duration_s}s_seed{seed}"
+        _save(f"loudness_norm/{tag}", tensors)
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -3111,6 +3157,7 @@ LAYERS = {
     "whisper_audio_emb": extract_whisper_audio_emb,
     "whisper_audio_window": extract_whisper_audio_window,
     "whisper_mel": extract_whisper_mel,
+    "loudness_norm": extract_loudness_norm,
 }
 
 
