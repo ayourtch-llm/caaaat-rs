@@ -26,5 +26,6 @@
 pub mod blocks;
 pub mod encoder_decoder;
 pub mod feat_cache;
+pub mod gaussian;
 pub mod primitives;
 pub mod structural;

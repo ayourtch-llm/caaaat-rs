@@ -1511,6 +1511,36 @@ def extract_autoencoder():
         _save(f"autoencoder/roundtrip_{suffix}", tensors)
 
 
+def extract_diagonal_gaussian():
+    print("[diagonal_gaussian]")
+    # parameters shape: (B, 2*z_dim, T_lat, H_lat, W_lat). We capture
+    # mean/std/sample-shape parity (the random sample itself isn't
+    # bit-exact across RNGs, but std and mean are deterministic).
+    cases = [
+        (1, 4, 2, 4, 4),
+        (2, 8, 3, 3, 3),
+    ]
+    for b, z, t, h, w in cases:
+        _set_seed(b * 1000 + z * 100 + t + h + w)
+        params = torch.randn(b, 2 * z, t, h, w, dtype=torch.float32)
+        # Build the upstream object manually and capture mean/logvar/std.
+        # clone() so safetensors doesn't see them sharing storage with params.
+        mean, logvar = torch.chunk(params, 2, dim=1)
+        logvar = torch.clamp(logvar, -30.0, 20.0)
+        std = torch.exp(0.5 * logvar)
+        _save(
+            f"diagonal_gaussian/params_b{b}_z{z}_t{t}_h{h}_w{w}",
+            {
+                "in_parameters": params,
+                "out_mean": mean.clone().contiguous(),
+                "out_logvar_clamped": logvar.clone().contiguous(),
+                "out_std": std.clone().contiguous(),
+                "meta_z_dim": _i64(z),
+                "meta_shape": _i64(b, z, t, h, w),
+            },
+        )
+
+
 def extract_avatar_dit_full():
     """Full top-level forward, including the audio_embs preprocessing
     pipeline. Compared to extract_avatar_dit (which bypasses preprocessing),
@@ -2081,6 +2111,7 @@ LAYERS = {
     "avatar_dit_block": extract_avatar_dit_block,
     "avatar_dit": extract_avatar_dit,
     "avatar_dit_full": extract_avatar_dit_full,
+    "diagonal_gaussian": extract_diagonal_gaussian,
 }
 
 
