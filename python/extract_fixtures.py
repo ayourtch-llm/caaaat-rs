@@ -368,10 +368,148 @@ def extract_blocks() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# attention (Attention self-attn, MultiHeadCrossAttention)
+# ---------------------------------------------------------------------------
+
+
+def _stub_bsa_imports() -> None:
+    """`longcat_video.modules.attention` unconditionally imports the BSA
+    Triton kernels at module load time, which requires a matching
+    torch/triton pair we don't have on CPU. Inject a stub module so the
+    import succeeds; we never reach `flash_attn_bsa_3d` because the dense
+    `_process_attn` monkey-patch replaces the entry point."""
+    import types
+    import sys
+
+    if "longcat_video.block_sparse_attention.bsa_interface" in sys.modules:
+        return
+
+    pkg = types.ModuleType("longcat_video.block_sparse_attention")
+    pkg.__path__ = []  # mark as a package
+    sub = types.ModuleType("longcat_video.block_sparse_attention.bsa_interface")
+
+    def _raise(*_a, **_kw):
+        raise RuntimeError("flash_attn_bsa_3d stub called — BSA path not available on CPU")
+
+    sub.flash_attn_bsa_3d = _raise
+    sys.modules["longcat_video.block_sparse_attention"] = pkg
+    sys.modules["longcat_video.block_sparse_attention.bsa_interface"] = sub
+
+
+def _patch_attention_for_dense() -> None:
+    """The Python `_process_attn` raises unless flashattn/xformers/bsa is
+    enabled. Monkey-patch it to do plain dense scaled-dot-product attention
+    so fixtures are reproducible without the GPU-only kernels."""
+    _stub_bsa_imports()
+    import torch.nn.functional as F
+    from longcat_video.modules.attention import Attention, MultiHeadCrossAttention
+
+    def dense_self(self, q, k, v, shape):
+        # q,k,v: (B, H, S, D)
+        return F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+
+    Attention._process_attn = dense_self
+
+    def dense_cross(self, x, cond, kv_seqlen):
+        import torch
+        B, N, C = x.shape
+        q = self.q_linear(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_linear(cond).view(B, -1, 2, self.num_heads, self.head_dim)
+        k = kv[:, :, 0].transpose(1, 2)
+        v = kv[:, :, 1].transpose(1, 2)
+        q, k = self.q_norm(q), self.k_norm(k)
+        scale = 1.0 / (self.head_dim ** 0.5)
+        out = F.scaled_dot_product_attention(q, k, v, scale=scale)
+        out = out.transpose(1, 2).contiguous().view(B, N, C)
+        return self.proj(out)
+
+    MultiHeadCrossAttention._process_cross_attn = dense_cross
+
+
+def extract_attention() -> None:
+    _patch_attention_for_dense()
+    from longcat_video.modules.attention import Attention, MultiHeadCrossAttention
+
+    print("[attention]")
+
+    # Self-attention with 3D RoPE.
+    cases_self = [
+        # (dim, num_heads, T, H, W)
+        (64, 4, 2, 4, 4),
+        (96, 6, 3, 4, 4),
+    ]
+    for dim, n_heads, t, h, w in cases_self:
+        head_dim = dim // n_heads
+        if head_dim % 8 != 0:
+            raise AssertionError(
+                f"head_dim={head_dim} must be multiple of 8 for 3D RoPE (case dim={dim}, heads={n_heads})"
+            )
+        _set_seed(dim * 100 + n_heads * 10 + t + h + w)
+        attn = Attention(dim=dim, num_heads=n_heads, cp_split_hw=(1, 1)).eval()
+        with torch.no_grad():
+            for p in attn.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        b = 2
+        seq = t * h * w
+        x = torch.randn(b, seq, dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = attn(x, shape=(t, h, w))
+        _save(
+            f"attention/self_d{dim}_h{n_heads}_t{t}_y{h}_x{w}",
+            _save_state_dict(
+                "attn",
+                attn,
+                {
+                    "in_x": x,
+                    "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                    "meta_num_heads": _i64(n_heads),
+                    "meta_grid": _i64(t, h, w),
+                },
+            ),
+        )
+
+    # Cross-attention (no num_cond_latents branch — that's image conditioning).
+    cases_cross = [
+        # (dim, num_heads, B, N, M)  — N = query tokens, M = key/value tokens
+        (64, 4, 2, 16, 32),
+        (96, 6, 1, 24, 12),
+    ]
+    for dim, n_heads, b, n, m in cases_cross:
+        _set_seed(dim * 1000 + n_heads * 100 + b * 10 + n + m)
+        cattn = MultiHeadCrossAttention(dim=dim, num_heads=n_heads).eval()
+        with torch.no_grad():
+            for p in cattn.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        x = torch.randn(b, n, dim, dtype=torch.float32)
+        cond = torch.randn(b, m, dim, dtype=torch.float32)
+        with torch.no_grad():
+            y = cattn(x, cond, kv_seqlen=[m] * b)
+        _save(
+            f"attention/cross_d{dim}_h{n_heads}_b{b}_n{n}_m{m}",
+            _save_state_dict(
+                "cattn",
+                cattn,
+                {
+                    "in_x": x,
+                    "in_cond": cond,
+                    "out_y": y.float(),
+                    "meta_dim": _i64(dim),
+                    "meta_num_heads": _i64(n_heads),
+                    "meta_b": _i64(b),
+                    "meta_n": _i64(n),
+                    "meta_m": _i64(m),
+                },
+            ),
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
     "blocks": extract_blocks,
+    "attention": extract_attention,
 }
 
 
