@@ -1315,6 +1315,78 @@ def extract_vae_structural() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Wan VAE encoder / decoder (small configs)
+# ---------------------------------------------------------------------------
+
+
+def extract_vae_encoder_decoder() -> None:
+    from longcat_video.modules.autoencoder_kl_wan import (
+        WanEncoder3d, WanDecoder3d,
+    )
+
+    print("[vae_encoder_decoder]")
+
+    # Two configs: residual (wan 2.2) and non-residual (wan 2.1).
+    for is_residual in [False, True]:
+        suffix = "residual" if is_residual else "vanilla"
+
+        # --- Encoder ---
+        _set_seed(7777 + int(is_residual))
+        enc = WanEncoder3d(
+            in_channels=3,
+            dim=16,
+            z_dim=4,
+            dim_mult=[1, 2, 2],
+            num_res_blocks=1,
+            attn_scales=[],
+            temperal_downsample=[True, False],
+            dropout=0.0,
+            is_residual=is_residual,
+        ).eval()
+        with torch.no_grad():
+            for p in enc.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        chunk_sizes = [1, 4, 4]
+        n_slots, ins, outs = _run_chunked(enc, chunk_sizes, 3, 8, 8)
+        _save_chunked(
+            f"vae_pipeline/encoder_{suffix}",
+            enc, n_slots, ins, outs, 3, chunk_sizes,
+            extra_meta={"meta_z_dim": _i64(4), "meta_is_residual": _i64(int(is_residual))},
+        )
+
+        # --- Decoder ---
+        _set_seed(9999 + int(is_residual))
+        dec = WanDecoder3d(
+            dim=16,
+            z_dim=4,
+            dim_mult=[1, 2, 2],
+            num_res_blocks=1,
+            attn_scales=[],
+            temperal_upsample=[False, True],
+            dropout=0.0,
+            out_channels=3,
+            is_residual=is_residual,
+        ).eval()
+        with torch.no_grad():
+            for p in dec.parameters():
+                p.copy_(torch.randn_like(p) * 0.05)
+        # Decoder is called one latent frame at a time per the upstream loop.
+        chunk_sizes = [1, 1, 1, 1]
+
+        def kw(i, cs):
+            return {"first_chunk": i == 0}
+
+        n_slots, ins, outs = _run_chunked(
+            dec, chunk_sizes, 4, 4, 4, kwargs_extra=kw,
+        )
+        _save_chunked(
+            f"vae_pipeline/decoder_{suffix}",
+            dec, n_slots, ins, outs, 4, chunk_sizes,
+            extra_meta={"meta_out_channels": _i64(3), "meta_is_residual": _i64(int(is_residual))},
+        )
+
+
 LAYERS = {
     "rope_3d": extract_rope_3d,
     "scheduler": extract_scheduler,
@@ -1328,6 +1400,7 @@ LAYERS = {
     "vae_primitives": extract_vae_primitives,
     "vae_blocks": extract_vae_blocks,
     "vae_structural": extract_vae_structural,
+    "vae_pipeline": extract_vae_encoder_decoder,
 }
 
 

@@ -24,6 +24,7 @@
 //! decoder to produce the correct number of output frames.
 
 pub mod blocks;
+pub mod encoder_decoder;
 pub mod feat_cache;
 pub mod primitives;
 pub mod structural;
