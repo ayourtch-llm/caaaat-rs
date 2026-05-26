@@ -195,6 +195,120 @@ pub fn generate_at2v_with_embeds(
     decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std, vae_dtype)
 }
 
+/// Same as [`generate_at2v_with_embeds`] but also returns the
+/// final denoised latent volume (B, C, T_latent, H_lat, W_lat) for the
+/// caller to use as a reference anchor in subsequent avc calls. Mirrors
+/// the upstream `output_type='both'` (frames + latent) used by
+/// `run_demo_avatar_single_audio_to_video.py` to feed
+/// `ref_latent = latent[:, :, :1].clone()` to the next segment.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_at2v_with_embeds_and_latents(
+    dit: &LongCatVideoAvatarTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_inference_steps: usize,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    enhance_hf: bool,
+    use_distill: bool,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    let batch_size = prompt_embeds.dim(0)?;
+    if negative_prompt_embeds.dim(0)? != batch_size {
+        candle_core::bail!(
+            "negative_prompt_embeds batch ({}) must match prompt_embeds batch ({})",
+            negative_prompt_embeds.dim(0)?,
+            batch_size
+        );
+    }
+    if audio_embs.dim(0)? != batch_size {
+        candle_core::bail!(
+            "audio_embs batch ({}) must match prompt_embeds batch ({})",
+            audio_embs.dim(0)?,
+            batch_size
+        );
+    }
+    if prompt_attention_mask.is_some() != negative_prompt_attention_mask.is_some() {
+        candle_core::bail!(
+            "generate_at2v_with_embeds_and_latents: prompt_attention_mask and \
+             negative_prompt_attention_mask must both be Some or both None"
+        );
+    }
+    if use_distill && enhance_hf {
+        candle_core::bail!(
+            "generate_at2v_with_embeds_and_latents: use_distill and enhance_hf are mutually exclusive"
+        );
+    }
+
+    let sigmas = if use_distill {
+        crate::pipeline::text_to_video::avatar_v15_distill_sigmas(
+            num_inference_steps,
+            num_inference_steps,
+            scheduler.num_train_timesteps,
+        )
+    } else {
+        t2v_sigmas_linspace(num_inference_steps)
+    };
+    scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+    if enhance_hf {
+        scheduler.enhance_hf(500.0, 0.0, 10, device)?;
+    }
+
+    let latents = match initial_latents {
+        Some(l) => l.clone(),
+        None => prepare_t2v_latents(
+            batch_size,
+            cfg.num_channels_latents,
+            height,
+            width,
+            num_frames,
+            cfg.vae_scale_temporal,
+            cfg.vae_scale_spatial,
+            device,
+        )?,
+    };
+
+    let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?
+        .to_dtype(dit_dtype)?;
+    let audio_embs_cat = Tensor::cat(&[audio_embs, audio_embs], 0)?.to_dtype(dit_dtype)?;
+    let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
+    let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
+    let prompt_attention_mask_cat = match (prompt_attention_mask, negative_prompt_attention_mask) {
+        (Some(pos), Some(neg)) => Some(Tensor::cat(&[neg, pos], 0)?),
+        _ => None,
+    };
+
+    let final_latents = denoise_at2v(
+        dit,
+        scheduler,
+        &latents,
+        &prompt_embeds_cat,
+        &neg_prompt_embeds_dit,
+        prompt_attention_mask_cat.as_ref(),
+        negative_prompt_attention_mask,
+        &audio_embs_cat,
+        &audio_uncond,
+        text_guidance_scale,
+        audio_guidance_scale,
+        dit_dtype,
+    )?;
+
+    let video = decode_video(vae, &final_latents, &cfg.latents_mean, &cfg.latents_std, vae_dtype)?;
+    Ok((video, final_latents))
+}
+
 /// Inner denoise loop for `generate_at2v`: two model calls per step
 /// (cond+uncond_text doubled, then fully-uncond single) with a flat
 /// dual-CFG mix.

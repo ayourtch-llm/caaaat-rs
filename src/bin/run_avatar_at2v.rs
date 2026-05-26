@@ -37,7 +37,8 @@ use caaaat_rs::modules::whisper::{
 };
 use caaaat_rs::audio_preprocess::loudness_norm;
 use caaaat_rs::pipeline::audio_to_video::{
-    generate_at2v_with_embeds, generate_avc_with_embeds_full,
+    generate_at2v_with_embeds, generate_at2v_with_embeds_and_latents,
+    generate_avc_with_embeds_full,
 };
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt, frames_to_cond_video};
 use caaaat_rs::text_processing::Umt5Tokenizer;
@@ -586,34 +587,70 @@ fn main() -> Result<()> {
     let pos_mask = Some(&prompt_out.prompt_attention_mask);
     let neg_mask = prompt_out.negative_prompt_attention_mask.as_ref();
 
-    // Segment 0: at2v with the first audio window.
+    // Segment 0: at2v with the first audio window. For multi-segment
+    // runs we use the latents-returning variant so we can extract a
+    // reference anchor (segment 0's first denoised latent) for the
+    // chained avc calls. Mirrors upstream
+    // run_demo_avatar_single_audio_to_video.py:301
+    // `ref_latent = latent[:, :, :1].clone()`.
     let seg0_audio = full_audio_embs
         .narrow(1, 0, args.num_frames)
         .context("slice audio_embs for segment 0")?;
-    let seg0_video = generate_at2v_with_embeds(
-        &dit,
-        &vae,
-        &mut scheduler,
-        &prompt_out.prompt_embeds,
-        neg_embeds,
-        pos_mask,
-        neg_mask,
-        &seg0_audio,
-        args.height,
-        args.width,
-        args.num_frames,
-        args.steps,
-        args.text_cfg,
-        args.audio_cfg,
-        args.enhance_hf,
-        args.use_distill,
-        &t2v_cfg,
-        &device,
-        None,
-        dtype,
-        dtype,
-    )
-    .context("generate_at2v_with_embeds (segment 0)")?;
+    let (seg0_video, ref_latent_for_avc) = if args.num_segments > 1 {
+        let (v, l) = generate_at2v_with_embeds_and_latents(
+            &dit,
+            &vae,
+            &mut scheduler,
+            &prompt_out.prompt_embeds,
+            neg_embeds,
+            pos_mask,
+            neg_mask,
+            &seg0_audio,
+            args.height,
+            args.width,
+            args.num_frames,
+            args.steps,
+            args.text_cfg,
+            args.audio_cfg,
+            args.enhance_hf,
+            args.use_distill,
+            &t2v_cfg,
+            &device,
+            None,
+            dtype,
+            dtype,
+        )
+        .context("generate_at2v_with_embeds_and_latents (segment 0)")?;
+        // Take the first latent frame as the anchor.
+        let ref_l = l.narrow(2, 0, 1).context("extract ref_latent")?.contiguous()?;
+        (v, Some(ref_l))
+    } else {
+        let v = generate_at2v_with_embeds(
+            &dit,
+            &vae,
+            &mut scheduler,
+            &prompt_out.prompt_embeds,
+            neg_embeds,
+            pos_mask,
+            neg_mask,
+            &seg0_audio,
+            args.height,
+            args.width,
+            args.num_frames,
+            args.steps,
+            args.text_cfg,
+            args.audio_cfg,
+            args.enhance_hf,
+            args.use_distill,
+            &t2v_cfg,
+            &device,
+            None,
+            dtype,
+            dtype,
+        )
+        .context("generate_at2v_with_embeds (segment 0)")?;
+        (v, None)
+    };
     info!(
         "segment 1/{}: at2v in {:.1}s, output {:?}",
         args.num_segments,
@@ -649,19 +686,16 @@ fn main() -> Result<()> {
             .context("frames_to_cond_video")?
             .to_dtype(dtype)?;
 
-        // ref_latent + ref_img_index are deferred: extracting segment 0's
-        // first latent requires generate_at2v_with_embeds to return the
-        // latent volume alongside frames. The current avc path runs the
-        // asymmetric self-attn branch with num_ref_latents=0, which is
-        // valid (Python asserts ref_latent != None but we relax that to
-        // also cover the no-ref case correctly).
+        // ref_latent: segment 0's first denoised latent frame, anchored
+        // at ref_img_index=10 in the RoPE temporal axis. Mirrors
+        // upstream run_demo_avatar_single_audio_to_video.py:301,333.
         let seg_video = generate_avc_with_embeds_full(
             &dit,
             &vae,
             &mut scheduler,
             &cond_video_5d,
-            None, // ref_latent
-            None, // ref_img_index
+            ref_latent_for_avc.as_ref(),
+            Some(10), // ref_img_index — upstream default
             &prompt_out.prompt_embeds,
             neg_embeds,
             pos_mask,
