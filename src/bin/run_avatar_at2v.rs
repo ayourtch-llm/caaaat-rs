@@ -36,8 +36,10 @@ use caaaat_rs::modules::whisper::{
     window_audio_emb,
 };
 use caaaat_rs::audio_preprocess::loudness_norm;
-use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
-use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
+use caaaat_rs::pipeline::audio_to_video::{
+    generate_at2v_with_embeds, generate_avc_with_embeds,
+};
+use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt, frames_to_cond_video};
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
 use caaaat_rs::weights_overlay::{
@@ -70,6 +72,8 @@ struct Args {
     lora_path: Option<PathBuf>,
     lora_multiplier: f32,
     int8: bool,
+    num_segments: usize,
+    num_cond_frames: usize,
 }
 
 impl Args {
@@ -96,6 +100,8 @@ impl Args {
         let mut lora_path: Option<PathBuf> = None;
         let mut lora_multiplier: f32 = 1.0;
         let mut int8 = false;
+        let mut num_segments: usize = 1;
+        let mut num_cond_frames: usize = 13;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -161,6 +167,20 @@ impl Args {
                 }
                 "--no-lora" => lora_path = Some(PathBuf::new()),
                 "--int8" => int8 = true,
+                "--num-segments" => {
+                    num_segments = iter
+                        .next()
+                        .unwrap_or_default()
+                        .parse()
+                        .context("--num-segments")?;
+                }
+                "--num-cond-frames" => {
+                    num_cond_frames = iter
+                        .next()
+                        .unwrap_or_default()
+                        .parse()
+                        .context("--num-cond-frames")?;
+                }
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -202,6 +222,22 @@ impl Args {
             );
         }
 
+        if num_segments < 1 {
+            bail!("--num-segments must be >= 1");
+        }
+        if num_segments > 1 {
+            if num_cond_frames == 0 {
+                bail!("--num-cond-frames must be >= 1 for multi-segment runs");
+            }
+            if num_cond_frames >= num_frames {
+                bail!(
+                    "--num-cond-frames ({}) must be < --num-frames ({})",
+                    num_cond_frames,
+                    num_frames
+                );
+            }
+        }
+
         Ok(Self {
             prompt,
             negative_prompt: neg,
@@ -224,6 +260,8 @@ impl Args {
             lora_path,
             lora_multiplier,
             int8,
+            num_segments,
+            num_cond_frames,
         })
     }
 
@@ -253,6 +291,9 @@ impl Args {
         println!("  --lora-multiplier <F>    LoRA delta scale (default 1.0; matches Python)");
         println!("  --int8                   Load INT8-quantized DiT (point --avatar-dir at base_model_int8);");
         println!("                           dequantizes weights on load. Mutually exclusive with LoRA paths.");
+        println!("  --num-segments <N>       Number of chained avc segments (default 1; >1 enables long-video).");
+        println!("                           Total frames = num_frames + (num_segments-1)*(num_frames-num_cond_frames).");
+        println!("  --num-cond-frames <K>    Overlap between segments (default 13; ignored if num_segments=1).");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -467,17 +508,23 @@ fn main() -> Result<()> {
     info!("mel: shape {:?}", mel.dims());
 
     let hiddens = whisper.forward_with_hiddens(&mel).context("Whisper.forward_with_hiddens")?;
-    let video_length = args.num_frames;
-    let full_audio_emb = layer_bucket_and_interpolate(&hiddens, video_length)
+    // For multi-segment runs the audio embedding spans every generated
+    // frame including the trailing-K overlaps between segments. Matches
+    // `run_demo_avatar_single_audio_to_video.py:186`:
+    //   total = num_frames + (num_segments-1)*(num_frames-num_cond_frames)
+    let total_video_length = args.num_frames
+        + args.num_segments.saturating_sub(1) * (args.num_frames - args.num_cond_frames);
+    let full_audio_emb = layer_bucket_and_interpolate(&hiddens, total_video_length)
         .context("layer_bucket_and_interpolate")?;
     // window_audio_emb takes rank-3 (T, 5, D) for single source — squeeze B=1.
     let full_squeezed = full_audio_emb.squeeze(0).context("squeeze audio_emb")?;
-    let audio_embs = window_audio_emb(&full_squeezed, video_length, 1)
+    let full_audio_embs = window_audio_emb(&full_squeezed, total_video_length, 1)
         .context("window_audio_emb")?;
     info!(
-        "audio_embs ready in {:.1}s, shape {:?}",
+        "audio_embs ready in {:.1}s, total shape {:?} (num_segments={})",
         t.elapsed().as_secs_f64(),
-        audio_embs.dims()
+        full_audio_embs.dims(),
+        args.num_segments,
     );
 
     // ---- 7. Encode prompt ----
@@ -495,10 +542,18 @@ fn main() -> Result<()> {
     .context("encode_prompt")?;
     info!("prompt encoded in {:.1}s", t.elapsed().as_secs_f64());
 
-    // ---- 8. Run at2v ----
+    // ---- 8. Run at2v (segment 0) + chained avc (segments 1..N) ----
     info!(
-        "running at2v: {}x{} x {} frames x {} steps (text_cfg={:.1}, audio_cfg={:.1}, enhance_hf={})",
-        args.height, args.width, args.num_frames, args.steps, args.text_cfg, args.audio_cfg, args.enhance_hf
+        "running at2v: {}x{} x {} frames x {} steps (text_cfg={:.1}, audio_cfg={:.1}, \
+         enhance_hf={}, num_segments={})",
+        args.height,
+        args.width,
+        args.num_frames,
+        args.steps,
+        args.text_cfg,
+        args.audio_cfg,
+        args.enhance_hf,
+        args.num_segments,
     );
     let t = Instant::now();
     let mut scheduler =
@@ -511,7 +566,11 @@ fn main() -> Result<()> {
     let pos_mask = Some(&prompt_out.prompt_attention_mask);
     let neg_mask = prompt_out.negative_prompt_attention_mask.as_ref();
 
-    let final_video = generate_at2v_with_embeds(
+    // Segment 0: at2v with the first audio window.
+    let seg0_audio = full_audio_embs
+        .narrow(1, 0, args.num_frames)
+        .context("slice audio_embs for segment 0")?;
+    let seg0_video = generate_at2v_with_embeds(
         &dit,
         &vae,
         &mut scheduler,
@@ -519,7 +578,7 @@ fn main() -> Result<()> {
         neg_embeds,
         pos_mask,
         neg_mask,
-        &audio_embs,
+        &seg0_audio,
         args.height,
         args.width,
         args.num_frames,
@@ -534,8 +593,102 @@ fn main() -> Result<()> {
         dtype,
         dtype,
     )
-    .context("generate_at2v_with_embeds")?;
-    info!("at2v done in {:.1}s, output {:?}", t.elapsed().as_secs_f64(), final_video.dims());
+    .context("generate_at2v_with_embeds (segment 0)")?;
+    info!(
+        "segment 1/{}: at2v in {:.1}s, output {:?}",
+        args.num_segments,
+        t.elapsed().as_secs_f64(),
+        seg0_video.dims()
+    );
+
+    // Stitch segments: keep segment 0 fully, then append seg_i frames after
+    // the leading `num_cond_frames` overlap.
+    let mut all_segments: Vec<candle_core::Tensor> = vec![seg0_video];
+
+    for seg_idx in 1..args.num_segments {
+        let seg_t = Instant::now();
+        // Audio window for this segment.
+        let audio_start = seg_idx * (args.num_frames - args.num_cond_frames);
+        let seg_audio = full_audio_embs
+            .narrow(1, audio_start, args.num_frames)
+            .with_context(|| {
+                format!(
+                    "slice audio_embs for segment {seg_idx} (start={audio_start}, len={})",
+                    args.num_frames
+                )
+            })?;
+
+        // cond_video = last `num_cond_frames` of previous output, mapped
+        // (B, T, H, W, 3) [0,1] → (B, 3, T, H, W) [-1,1].
+        let prev_video = all_segments
+            .last()
+            .expect("at least one segment generated by now");
+        let prev_t = prev_video.dim(1)?;
+        let tail = prev_video.narrow(1, prev_t - args.num_cond_frames, args.num_cond_frames)?;
+        let cond_video_5d = frames_to_cond_video(&tail)
+            .context("frames_to_cond_video")?
+            .to_dtype(dtype)?;
+
+        let seg_video = generate_avc_with_embeds(
+            &dit,
+            &vae,
+            &mut scheduler,
+            &cond_video_5d,
+            &prompt_out.prompt_embeds,
+            neg_embeds,
+            pos_mask,
+            neg_mask,
+            &seg_audio,
+            args.height,
+            args.width,
+            args.num_frames,
+            args.num_cond_frames,
+            args.steps,
+            args.text_cfg,
+            args.audio_cfg,
+            args.enhance_hf,
+            &t2v_cfg,
+            &device,
+            None,
+            dtype,
+            dtype,
+        )
+        .with_context(|| format!("generate_avc_with_embeds (segment {seg_idx})"))?;
+        info!(
+            "segment {}/{}: avc in {:.1}s, output {:?}",
+            seg_idx + 1,
+            args.num_segments,
+            seg_t.elapsed().as_secs_f64(),
+            seg_video.dims()
+        );
+        all_segments.push(seg_video);
+    }
+
+    // Concatenate segments along the temporal axis (dim=1), dropping the
+    // leading `num_cond_frames` of each segment after the first to avoid
+    // duplicating overlap frames.
+    let final_video = if all_segments.len() == 1 {
+        all_segments.into_iter().next().unwrap()
+    } else {
+        let mut pieces: Vec<candle_core::Tensor> = Vec::with_capacity(all_segments.len());
+        pieces.push(all_segments[0].clone());
+        for seg in all_segments.iter().skip(1) {
+            let t_seg = seg.dim(1)?;
+            let new = seg.narrow(
+                1,
+                args.num_cond_frames,
+                t_seg - args.num_cond_frames,
+            )?;
+            pieces.push(new);
+        }
+        candle_core::Tensor::cat(&pieces, 1).context("stitch segments")?
+    };
+    info!(
+        "total inference: {:.1}s across {} segments, stitched output {:?}",
+        t.elapsed().as_secs_f64(),
+        args.num_segments,
+        final_video.dims()
+    );
 
     // ---- 9. Write frames ----
     let paths = write_batched_frames_to_png(&final_video, &args.output_dir, "frame")

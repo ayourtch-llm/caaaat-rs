@@ -457,6 +457,24 @@ pub fn frames_postprocess(video: &Tensor) -> Result<Tensor> {
     permuted.contiguous()
 }
 
+/// Inverse of [`frames_postprocess`]: take a generated-frames tensor
+/// `(B, T, H, W, C)` in `[0, 1]` and turn it back into a VAE-ready
+/// `(B, C, T, H, W)` tensor in `[-1, 1]`.
+///
+/// Used by long-video orchestration to feed the last K frames of
+/// segment `i`'s output as the cond_video of segment `i+1`. The Python
+/// pipeline routes the same data through `uint8 → PIL → diffusers
+/// VaeImageProcessor.preprocess`; we elide the uint8 round-trip since
+/// our generated frames are already f32 in [0, 1].
+pub fn frames_to_cond_video(frames: &Tensor) -> Result<Tensor> {
+    let (_b, _t, _h, _w, _c) = frames.dims5()?;
+    // (B, T, H, W, C) → (B, C, T, H, W)
+    let permuted = frames.permute((0, 4, 1, 2, 3))?.contiguous()?;
+    // [0, 1] → [-1, 1]: x * 2 - 1
+    let scaled = ((permuted * 2.0_f64)? - 1.0_f64)?;
+    Ok(scaled)
+}
+
 /// End-to-end VAE decode for a t2v latent tensor: denormalize → VAE.decode
 /// → frames_postprocess. Mirrors the post-loop block in `generate_t2v`:
 ///
@@ -696,4 +714,50 @@ pub fn denoise_cfg(
         trajectory.push(latents.clone());
     }
     Ok(trajectory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn frames_to_cond_video_inverts_postprocess() {
+        // Synthesize a (B, C, T, H, W) tensor in [-1, 1], roundtrip through
+        // frames_postprocess → frames_to_cond_video and check it matches.
+        let dev = Device::Cpu;
+        let original = Tensor::from_vec(
+            vec![-1.0_f32, -0.5, 0.0, 0.25, 0.75, 1.0, -0.8, 0.3],
+            (1, 1, 2, 2, 2),
+            &dev,
+        )
+        .unwrap();
+        let frames = frames_postprocess(&original).unwrap();
+        // frames shape: (1, T=2, H=2, W=2, C=1)
+        assert_eq!(frames.dims(), &[1, 2, 2, 2, 1]);
+        let back = frames_to_cond_video(&frames).unwrap();
+        assert_eq!(back.dims(), &[1, 1, 2, 2, 2]);
+        let orig_vals: Vec<f32> = original.flatten_all().unwrap().to_vec1().unwrap();
+        let back_vals: Vec<f32> = back.flatten_all().unwrap().to_vec1().unwrap();
+        for (o, b) in orig_vals.iter().zip(back_vals.iter()) {
+            assert!(
+                (o - b).abs() < 1e-6,
+                "roundtrip mismatch: orig={o}, back={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_to_cond_video_maps_zero_to_minus_one() {
+        // [0, 1] → [-1, 1]: 0 → -1, 0.5 → 0, 1 → 1.
+        let dev = Device::Cpu;
+        let frames = Tensor::from_vec(vec![0.0_f32, 0.5, 1.0], (1, 1, 1, 1, 3), &dev).unwrap();
+        let cond = frames_to_cond_video(&frames).unwrap();
+        // (B=1, C=3, T=1, H=1, W=1)
+        assert_eq!(cond.dims(), &[1, 3, 1, 1, 1]);
+        let vals: Vec<f32> = cond.flatten_all().unwrap().to_vec1().unwrap();
+        assert!((vals[0] - (-1.0)).abs() < 1e-6, "vals[0]={}", vals[0]);
+        assert!((vals[1] - 0.0).abs() < 1e-6, "vals[1]={}", vals[1]);
+        assert!((vals[2] - 1.0).abs() < 1e-6, "vals[2]={}", vals[2]);
+    }
 }
