@@ -177,6 +177,42 @@ impl LongCatVideoAvatarTransformer3D {
         )
     }
 
+    /// Avatar-aware forward with optional conditioning + KV-cache.
+    ///
+    /// `args` carries the avatar-1.5 long-video knobs (num_cond_latents,
+    /// num_ref_latents, ref_img_index, kv_cache_dict, return_kv,
+    /// skip_crs_attn). Mirrors
+    /// `tmp/LongCat-Video/longcat_video/modules/avatar/longcat_video_dit_avatar.py:377-516`.
+    ///
+    /// The audio preprocessing branch is identical to [`Self::forward`].
+    /// The block stack is run through
+    /// [`super::dit_block::LongCatAvatarSingleStreamBlock::forward_with_cond`]
+    /// which threads the per-block KV-cache and num_cond_latents args.
+    ///
+    /// Returns `(output, Some(kv_cache_dict))` when `args.return_kv == true`,
+    /// otherwise `(output, None)`.
+    pub fn forward_with_cond(
+        &self,
+        hidden_states: &Tensor,
+        timestep: &Tensor,
+        encoder_hidden_states: &Tensor,
+        encoder_attention_mask: Option<&Tensor>,
+        audio_embs: &Tensor,
+        args: &DitCondArgs,
+    ) -> Result<(Tensor, Option<KvCacheDict>)> {
+        let (_, _, t_in, _, _) = hidden_states.dims5()?;
+        let n_t = t_in / self.cfg.patch_size.0;
+        let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t)?;
+        self.forward_with_cond_and_audio(
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            &audio_hidden,
+            args,
+        )
+    }
+
     /// Build the `(B*N_t, M, C)` audio context tokens fed to each avatar
     /// block, from the raw `audio_embs`. Mirrors the einops rearrange
     /// dance in `avatar/longcat_video_dit_avatar.py:420-450`.
@@ -315,6 +351,28 @@ impl LongCatVideoAvatarTransformer3D {
         encoder_attention_mask: Option<&Tensor>,
         audio_hidden_states: &Tensor,
     ) -> Result<Tensor> {
+        let (out, _kv) = self.forward_with_cond_and_audio(
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            audio_hidden_states,
+            &DitCondArgs::default(),
+        )?;
+        Ok(out)
+    }
+
+    /// `forward_with_audio_hidden_states` extended with the conditioning
+    /// + KV-cache args used by `generate_avc` (long-video).
+    pub fn forward_with_cond_and_audio(
+        &self,
+        hidden_states: &Tensor,
+        timestep: &Tensor,
+        encoder_hidden_states: &Tensor,
+        encoder_attention_mask: Option<&Tensor>,
+        audio_hidden_states: &Tensor,
+        args: &DitCondArgs,
+    ) -> Result<(Tensor, Option<KvCacheDict>)> {
         let (b, _, t_in, h_in, w_in) = hidden_states.dims5()?;
         let (p_t, p_h, p_w) = self.cfg.patch_size;
         if p_t != 1 {
@@ -402,10 +460,38 @@ impl LongCatVideoAvatarTransformer3D {
         let y4 = self.y_embedder.forward(&enc)?;
         let y = y4.squeeze(1)?;
 
-        // 4. Block stack.
+        // 4. Block stack — thread per-block KV-cache + cond args.
         let mut hs = x;
-        for block in &self.blocks {
-            hs = block.forward(&hs, &y, &t_emb, audio_hidden_states, (n_t, n_h, n_w))?;
+        let mut out_kv: Option<KvCacheDict> = if args.return_kv {
+            Some(KvCacheDict::with_capacity(self.blocks.len()))
+        } else {
+            None
+        };
+        for (i, block) in self.blocks.iter().enumerate() {
+            let kv_in = args
+                .kv_cache_dict
+                .as_ref()
+                .and_then(|d| d.get(&i));
+            let block_args = crate::modules::avatar::dit_block::BlockCondArgs {
+                num_cond_latents: args.num_cond_latents,
+                num_ref_latents: args.num_ref_latents,
+                ref_img_index: args.ref_img_index,
+                kv_cache: kv_in,
+                return_kv: args.return_kv,
+                skip_crs_attn: args.skip_crs_attn,
+            };
+            let (h_out, kv) = block.forward_with_cond(
+                &hs,
+                &y,
+                &t_emb,
+                audio_hidden_states,
+                (n_t, n_h, n_w),
+                &block_args,
+            )?;
+            hs = h_out;
+            if let (Some(map), Some(kv_pair)) = (out_kv.as_mut(), kv) {
+                map.insert(i, kv_pair);
+            }
         }
 
         // 5. Final layer.
@@ -418,8 +504,34 @@ impl LongCatVideoAvatarTransformer3D {
             (p_t, p_h, p_w),
             self.cfg.out_channels,
         )?;
-        out.to_dtype(DType::F32)
+        Ok((out.to_dtype(DType::F32)?, out_kv))
     }
+}
+
+/// Per-block KV-cache map: block index → `(k_cache, v_cache)`. Mirrors
+/// the Python `kv_cache_dict` dict.
+pub type KvCacheDict = std::collections::HashMap<usize, (Tensor, Tensor)>;
+
+/// Conditioning + KV-cache args for
+/// [`LongCatVideoAvatarTransformer3D::forward_with_cond`] /
+/// [`LongCatVideoAvatarTransformer3D::forward_with_cond_and_audio`].
+#[derive(Debug, Clone, Default)]
+pub struct DitCondArgs<'a> {
+    /// Number of leading latent frames that are conditioning (ref +
+    /// cond_videos). 0 disables all conditioning branches.
+    pub num_cond_latents: usize,
+    /// How many of the leading frames are reference anchors.
+    pub num_ref_latents: usize,
+    /// RoPE temporal coordinate for the reference frame.
+    pub ref_img_index: Option<usize>,
+    /// Per-block KV-cache (populated by a prior `return_kv=true` call).
+    /// When provided, the DiT input is expected to be NOISE-ONLY in the
+    /// temporal axis (`T_in = T_total - num_cond_latents`).
+    pub kv_cache_dict: Option<&'a KvCacheDict>,
+    /// Capture the un-roped self-attn K/V on this call.
+    pub return_kv: bool,
+    /// Skip text + audio cross-attns (used by `_cache_clean_latents`).
+    pub skip_crs_attn: bool,
 }
 
 /// Inverse of patch embedding. Identical to the helper in `super::super::dit`
