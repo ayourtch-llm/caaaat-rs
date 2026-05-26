@@ -288,12 +288,22 @@ impl Attention {
 
         // 2. Concat cache + new on the seq axis.
         let (k_cache, v_cache) = kv_cache;
-        // k_cache is the cache contents, shape (B, H, cache_seq, D) where
+        // k_cache is the cache contents, shape (B_cache, H, cache_seq, D) where
         // cache_seq == num_cond_latents * H * W from the populating call.
+        // Python allows B_cache in [1, B] and repeats when needed (see
+        // attention.py:229-232). We mirror that — the cache populate runs
+        // on a single-batch cond_latents tensor while the denoise loop
+        // doubles the batch for CFG.
         let (cb, ch, k_cache_seq, kd) = k_cache.dims4()?;
-        if cb != b || ch != self.num_heads || kd != self.head_dim {
+        if ch != self.num_heads || kd != self.head_dim {
             candle_core::bail!(
-                "kv_cache shape (B={cb}, H={ch}, S={k_cache_seq}, D={kd}) does not match x"
+                "kv_cache head dims (H={ch}, D={kd}) don't match attn (H={}, D={})",
+                self.num_heads, self.head_dim
+            );
+        }
+        if cb != b && cb != 1 {
+            candle_core::bail!(
+                "kv_cache batch {cb} must equal B={b} or 1 (will broadcast)"
             );
         }
         let expected_cache_seq = args.num_cond_latents * s_per_frame;
@@ -303,8 +313,22 @@ impl Attention {
                 args.num_cond_latents
             );
         }
-        let k_full = Tensor::cat(&[k_cache, &k], 2)?.contiguous()?;
-        let v_full = Tensor::cat(&[v_cache, &v], 2)?.contiguous()?;
+        let k_cache_b = if cb == 1 && b > 1 {
+            k_cache
+                .broadcast_as(&[b, self.num_heads, k_cache_seq, self.head_dim][..])?
+                .contiguous()?
+        } else {
+            k_cache.clone()
+        };
+        let v_cache_b = if cb == 1 && b > 1 {
+            v_cache
+                .broadcast_as(&[b, self.num_heads, k_cache_seq, self.head_dim][..])?
+                .contiguous()?
+        } else {
+            v_cache.clone()
+        };
+        let k_full = Tensor::cat(&[&k_cache_b, &k], 2)?.contiguous()?;
+        let v_full = Tensor::cat(&[&v_cache_b, &v], 2)?.contiguous()?;
 
         // 3. Pad q with zeros along seq to length n_full = t*h*w, apply rope_3d
         //    on the full grid, strip back to (B, H, n_noise, D).
