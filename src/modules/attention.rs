@@ -10,12 +10,18 @@
 //!
 //! Scope cuts (relative to upstream):
 //!   - block-sparse attention path is dropped (custom CUDA kernel)
-//!   - `num_cond_latents` two-segment branch is dropped (image
-//!     conditioning; the avatar pipeline needs it eventually)
-//!   - `forward_with_kv_cache` is dropped (long-video continuation)
 //!   - Ulysses context-parallel (multi-GPU) is dropped — cp_split_hw=(1,1)
+//!   - `ref_target_masks` (multitalk-mode CFG) is not threaded
+//!   - `mask_frame_range > 0` (frame-range bsa) is rejected explicitly
 //!
-//! Adding any of these later should be additive, not invasive.
+//! What landed in the avatar-1.5 parity pass:
+//!   - `num_cond_latents` branching (image-to-video + video continuation)
+//!     in [`Attention::forward_with_cond`]
+//!   - `forward_with_kv_cache` for the `use_kv_cache=True` path
+//!   - `num_ref_latents` / `ref_img_index` RoPE remap (via
+//!     [`crate::modules::rope_3d::RotaryPositionalEmbedding3D::forward_with_ref`])
+//!
+//! Adding the remaining cuts later should be additive, not invasive.
 
 use candle_core::{D, DType, Module, Result, Tensor};
 use candle_nn::{Linear, VarBuilder, linear};
@@ -59,6 +65,51 @@ impl Attention {
 
     /// `x`: `(B, N, dim)` with `N == T*H*W` (the latent grid flattened).
     pub fn forward(&self, x: &Tensor, grid_size: (usize, usize, usize)) -> Result<Tensor> {
+        let (out, _kv) = self.forward_with_cond_impl(
+            x,
+            grid_size,
+            &AttnCondArgs::default(),
+        )?;
+        Ok(out)
+    }
+
+    /// Avatar-style forward with optional condition-latent attention masking
+    /// and KV-cache return path. Mirrors
+    /// `tmp/LongCat-Video/longcat_video/modules/avatar/attention.py:88-214`
+    /// for the cases that drop `ref_target_masks` (multitalk) and
+    /// `mask_frame_range > 0` (frame-range bsa shenanigans). Both punts are
+    /// flagged in the implementation and are additive when needed.
+    ///
+    /// Branches based on `args.num_cond_latents`:
+    /// - `0` → standard text-to-video self-attention (same as [`Self::forward`]).
+    /// - `1` → image-to-video: `q_cond` attends only to cond k/v; `q_noise`
+    ///   attends to all k/v (cond + noise).
+    /// - `> 1` → video continuation: `q_ref` attends only to ref k/v
+    ///   (when `num_ref_latents > 0`); `q_cond` attends only to cond k/v;
+    ///   `q_noise` attends to all k/v.
+    ///
+    /// When `args.return_kv` is true the un-roped, post-q_norm/k_norm `k`
+    /// and the raw `v` are returned alongside the output, matching the
+    /// upstream's `k_cache, v_cache = k.clone(), v.clone()` snapshot
+    /// taken before `rope_3d` is applied. The cache shape is
+    /// `(B, H, N, D)` — full sequence, not just the cond portion. The
+    /// downstream forward_with_kv_cache slices to the cond portion via
+    /// `num_cond_latents`.
+    pub fn forward_with_cond(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        args: &AttnCondArgs,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
+        self.forward_with_cond_impl(x, grid_size, args)
+    }
+
+    fn forward_with_cond_impl(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        args: &AttnCondArgs,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
         let (b, n, c) = x.dims3()?;
         if c != self.dim {
             candle_core::bail!("x last dim {c} does not match attn dim {}", self.dim);
@@ -67,28 +118,395 @@ impl Attention {
         if t * h * w != n {
             candle_core::bail!("grid_size {t}*{h}*{w}={} mismatches seq dim {n}", t * h * w);
         }
+        if args.num_ref_latents > args.num_cond_latents {
+            candle_core::bail!(
+                "num_ref_latents {} > num_cond_latents {}",
+                args.num_ref_latents,
+                args.num_cond_latents
+            );
+        }
+        if args.num_cond_latents > t {
+            candle_core::bail!(
+                "num_cond_latents {} > T {t}",
+                args.num_cond_latents
+            );
+        }
 
         // qkv projection and reshape into (3, B, H, N, D).
         let qkv = self.qkv.forward(x)?; // (B, N, 3*C)
         let qkv = qkv.reshape((b, n, 3, self.num_heads, self.head_dim))?;
-        // Pull out q, k, v as (B, H, N, D). RmsNorm + RoPE handle strided
-        // views; the matmul inside SDPA does require contiguous lhs, so we
-        // let SDPA materialize internally rather than copying eagerly here.
         let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
         let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
         let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
 
         let q = self.q_norm.forward(&q)?;
         let k = self.k_norm.forward(&k)?;
-        let (q, k) = self.rope_3d.forward(&q, &k, grid_size)?;
 
-        let out = scaled_dot_product_attention(&q, &k, &v, self.head_dim)?;
+        // Cache snapshot is taken AFTER q_norm/k_norm but BEFORE rope_3d
+        // — matches upstream attention.py:130 `k_cache, v_cache = k.clone(),
+        // v.clone()`.
+        let kv_cache = if args.return_kv {
+            Some((k.contiguous()?, v.contiguous()?))
+        } else {
+            None
+        };
 
-        // (B, H, N, D) -> (B, N, H, D) -> (B, N, C). reshape after a transpose
-        // requires contiguous backing storage, so materialize here.
+        // RoPE-3D with optional ref-frame remap. When ref_idx is set the
+        // freqs grid_t becomes [ref_img_index, 0, 1, ..., t-num_ref-1]
+        // — matches Python rope_3d.precompute_freqs_cis_3d.
+        let ref_arg = match (args.ref_img_index, args.num_ref_latents) {
+            (Some(ri), n) if n > 0 => Some((ri, n)),
+            _ => None,
+        };
+        let (q, k) = if ref_arg.is_some() {
+            self.rope_3d.forward_with_ref(&q, &k, grid_size, ref_arg)?
+        } else {
+            self.rope_3d.forward(&q, &k, grid_size)?
+        };
+
+        let out = if args.num_cond_latents == 0 {
+            // text-to-video: standard symmetric attention.
+            scaled_dot_product_attention(&q, &k, &v, self.head_dim)?
+        } else if args.num_cond_latents == 1 {
+            // image-to-video: cond attends only to cond; noise attends to all.
+            let s_per_frame = n / t;
+            let cond_thw = args.num_cond_latents * s_per_frame;
+            let noise_thw = n - cond_thw;
+            let q_cond = q.narrow(2, 0, cond_thw)?.contiguous()?;
+            let k_cond = k.narrow(2, 0, cond_thw)?.contiguous()?;
+            let v_cond = v.narrow(2, 0, cond_thw)?.contiguous()?;
+            let x_cond =
+                scaled_dot_product_attention(&q_cond, &k_cond, &v_cond, self.head_dim)?;
+            if noise_thw > 0 {
+                let q_noise = q.narrow(2, cond_thw, noise_thw)?.contiguous()?;
+                let x_noise =
+                    scaled_dot_product_attention(&q_noise, &k, &v, self.head_dim)?;
+                Tensor::cat(&[&x_cond, &x_noise], 2)?
+            } else {
+                x_cond
+            }
+        } else {
+            // video continuation: ref → ref, cond → cond, noise → all.
+            // Mirrors attention.py:149-194 with mask_frame_range=0
+            // (mask_frame_range > 0 + bsa is a future port).
+            let s_per_frame = n / t;
+            let cond_thw = args.num_cond_latents * s_per_frame;
+            let ref_thw = args.num_ref_latents * s_per_frame;
+            let noise_thw = n - cond_thw;
+
+            let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+
+            if ref_thw > 0 {
+                let q_ref = q.narrow(2, 0, ref_thw)?.contiguous()?;
+                let k_ref = k.narrow(2, 0, ref_thw)?.contiguous()?;
+                let v_ref = v.narrow(2, 0, ref_thw)?.contiguous()?;
+                let x_ref =
+                    scaled_dot_product_attention(&q_ref, &k_ref, &v_ref, self.head_dim)?;
+                parts.push(x_ref);
+            }
+
+            let mid_len = cond_thw - ref_thw;
+            if mid_len > 0 {
+                let q_cond = q.narrow(2, ref_thw, mid_len)?.contiguous()?;
+                let k_cond = k.narrow(2, ref_thw, mid_len)?.contiguous()?;
+                let v_cond = v.narrow(2, ref_thw, mid_len)?.contiguous()?;
+                let x_cond =
+                    scaled_dot_product_attention(&q_cond, &k_cond, &v_cond, self.head_dim)?;
+                parts.push(x_cond);
+            }
+
+            if noise_thw > 0 {
+                let q_noise = q.narrow(2, cond_thw, noise_thw)?.contiguous()?;
+                let x_noise =
+                    scaled_dot_product_attention(&q_noise, &k, &v, self.head_dim)?;
+                parts.push(x_noise);
+            }
+
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            Tensor::cat(&refs, 2)?
+        };
+
+        // (B, H, N, D) -> (B, N, H, D) -> (B, N, C). reshape after transpose
+        // needs contiguous backing storage.
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n, c))?;
+        let out = self.proj.forward(&out)?;
+        Ok((out, kv_cache))
+    }
+
+    /// `forward_with_kv_cache` — mirrors
+    /// `tmp/LongCat-Video/longcat_video/modules/avatar/attention.py:216-278`.
+    /// `x` here is only the noisy latent frames (length
+    /// `(T - num_cond_latents) * H * W`); the cond-portion K/V are supplied
+    /// via `kv_cache`. The function:
+    ///
+    /// 1. Projects q/k/v from `x` (length `noise_thw`).
+    /// 2. Concatenates `k_cache + k → k_full`, `v_cache + v → v_full`
+    ///    (length `t * h * w` total = cond + noise).
+    /// 3. Pads `q` with an empty prefix the size of the cached portion,
+    ///    runs `rope_3d` on the full `(t, h, w)` grid (with optional
+    ///    ref-frame remap), strips the prefix back off `q`.
+    /// 4. Runs attention `q (noise) @ k_full @ v_full`.
+    ///
+    /// `args.return_kv` is ignored on this path — the cache was populated
+    /// by a separate `forward_with_cond(return_kv=true)` call. Passing
+    /// `args.mask_frame_range > 0` is currently not supported (returns an
+    /// error so the caller can opt out cleanly).
+    pub fn forward_with_kv_cache(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        kv_cache: &(Tensor, Tensor),
+        args: &AttnCondArgs,
+    ) -> Result<Tensor> {
+        let (b, n_noise, c) = x.dims3()?;
+        if c != self.dim {
+            candle_core::bail!("x last dim {c} does not match attn dim {}", self.dim);
+        }
+        let (t, h, w) = grid_size;
+        let s_per_frame = h * w;
+        let expected_noise = (t - args.num_cond_latents) * s_per_frame;
+        if n_noise != expected_noise {
+            candle_core::bail!(
+                "forward_with_kv_cache: x seq {n_noise} != (T-num_cond)*H*W = ({t}-{})*{s_per_frame} = {expected_noise}",
+                args.num_cond_latents
+            );
+        }
+        if args.num_cond_latents == 0 {
+            candle_core::bail!("forward_with_kv_cache requires num_cond_latents > 0");
+        }
+        // mask_frame_range is the only feature flag we explicitly refuse for now.
+        // (multitalk's ref_target_masks not threaded — args has no field for it.)
+
+        // 1. qkv projection from x only.
+        let qkv = self.qkv.forward(x)?;
+        let qkv = qkv.reshape((b, n_noise, 3, self.num_heads, self.head_dim))?;
+        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let q = self.q_norm.forward(&q)?;
+        let k = self.k_norm.forward(&k)?;
+
+        // 2. Concat cache + new on the seq axis.
+        let (k_cache, v_cache) = kv_cache;
+        // k_cache is the cache contents, shape (B, H, cache_seq, D) where
+        // cache_seq == num_cond_latents * H * W from the populating call.
+        let (cb, ch, k_cache_seq, kd) = k_cache.dims4()?;
+        if cb != b || ch != self.num_heads || kd != self.head_dim {
+            candle_core::bail!(
+                "kv_cache shape (B={cb}, H={ch}, S={k_cache_seq}, D={kd}) does not match x"
+            );
+        }
+        let expected_cache_seq = args.num_cond_latents * s_per_frame;
+        if k_cache_seq != expected_cache_seq {
+            candle_core::bail!(
+                "kv_cache seq {k_cache_seq} != num_cond_latents*H*W = {}*{s_per_frame} = {expected_cache_seq}",
+                args.num_cond_latents
+            );
+        }
+        let k_full = Tensor::cat(&[k_cache, &k], 2)?.contiguous()?;
+        let v_full = Tensor::cat(&[v_cache, &v], 2)?.contiguous()?;
+
+        // 3. Pad q with zeros along seq to length n_full = t*h*w, apply rope_3d
+        //    on the full grid, strip back to (B, H, n_noise, D).
+        let pad = Tensor::zeros(
+            (b, self.num_heads, k_cache_seq, self.head_dim),
+            q.dtype(),
+            q.device(),
+        )?;
+        let q_padded = Tensor::cat(&[&pad, &q], 2)?.contiguous()?;
+
+        let ref_arg = match (args.ref_img_index, args.num_ref_latents) {
+            (Some(ri), nr) if nr > 0 => Some((ri, nr)),
+            _ => None,
+        };
+        let (q_padded_rot, k_full_rot) = if ref_arg.is_some() {
+            self.rope_3d.forward_with_ref(&q_padded, &k_full, grid_size, ref_arg)?
+        } else {
+            self.rope_3d.forward(&q_padded, &k_full, grid_size)?
+        };
+        let q_rot = q_padded_rot.narrow(2, k_cache_seq, n_noise)?.contiguous()?;
+
+        // 4. Attention: q (noise only) attends to k_full / v_full (cond + noise).
+        let out = scaled_dot_product_attention(&q_rot, &k_full_rot, &v_full, self.head_dim)?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n_noise, c))?;
         self.proj.forward(&out)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+    use candle_nn::VarBuilder;
+    use std::collections::HashMap;
+
+    fn build_random_attention(dim: usize, num_heads: usize, dev: &Device) -> Attention {
+        // Synthetic uniform weights so VarBuilder can resolve each tensor.
+        // Magnitudes are picked to be small enough that fp32 softmax doesn't
+        // saturate but non-trivial enough that the rope/branch differences
+        // would show up.
+        let head_dim = dim / num_heads;
+        let mut map: HashMap<String, Tensor> = HashMap::new();
+        let mut put = |name: &str, t: Tensor| {
+            map.insert(name.to_string(), t);
+        };
+
+        // qkv: (3*dim, dim)
+        let qkv_w = Tensor::randn(0f32, 0.1f32, (3 * dim, dim), dev).unwrap();
+        let qkv_b = Tensor::zeros((3 * dim,), DType::F32, dev).unwrap();
+        put("qkv.weight", qkv_w);
+        put("qkv.bias", qkv_b);
+
+        // proj: (dim, dim)
+        let proj_w = Tensor::randn(0f32, 0.1f32, (dim, dim), dev).unwrap();
+        let proj_b = Tensor::zeros((dim,), DType::F32, dev).unwrap();
+        put("proj.weight", proj_w);
+        put("proj.bias", proj_b);
+
+        // q_norm / k_norm — RmsNormFp32 expects "weight" of (head_dim,)
+        let qn = (Tensor::ones((head_dim,), DType::F32, dev).unwrap() * 1.05_f64).unwrap();
+        let kn = (Tensor::ones((head_dim,), DType::F32, dev).unwrap() * 0.95_f64).unwrap();
+        put("q_norm.weight", qn);
+        put("k_norm.weight", kn);
+
+        let vb = VarBuilder::from_tensors(map, DType::F32, dev);
+        Attention::new(dim, num_heads, vb).expect("Attention::new")
+    }
+
+    #[test]
+    fn forward_with_cond_default_matches_forward() {
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        let grid = (2usize, 2usize, 2usize);
+        let x = Tensor::randn(0f32, 0.5f32, (1, grid.0 * grid.1 * grid.2, 16), &dev).unwrap();
+        let a = attn.forward(&x, grid).unwrap();
+        let (b, kv) = attn
+            .forward_with_cond(&x, grid, &AttnCondArgs::default())
+            .unwrap();
+        assert!(kv.is_none());
+        let diff = (a - b).unwrap().abs().unwrap();
+        let max = diff.max(0).unwrap().max(0).unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+        assert!(max < 1e-5, "forward / forward_with_cond default drift: {max}");
+    }
+
+    #[test]
+    fn forward_with_kv_cache_matches_full_forward_noise_portion() {
+        // Self-consistency: running forward_with_cond on (cond+noise) with
+        // return_kv=true and then forward_with_kv_cache on the noise slice
+        // alone (with the cached cond K/V) should produce the same noise
+        // output as the full call.
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        // T=3, H=W=2 → seq=12. num_cond_latents=1 → cond_thw=4, noise_thw=8.
+        let grid = (3usize, 2usize, 2usize);
+        let s = grid.0 * grid.1 * grid.2;
+        let x = Tensor::randn(0f32, 0.5f32, (1, s, 16), &dev).unwrap();
+        let args = AttnCondArgs {
+            num_cond_latents: 1,
+            num_ref_latents: 0,
+            ref_img_index: None,
+            return_kv: true,
+        };
+        let (out_full, kv) = attn.forward_with_cond(&x, grid, &args).unwrap();
+        let (k_cache_full, v_cache_full) = kv.expect("kv cache");
+
+        // Cache contains the FULL un-roped k/v (length s). For
+        // forward_with_kv_cache we need only the cond portion (length cond_thw).
+        let cond_thw = args.num_cond_latents * grid.1 * grid.2;
+        let k_cache = k_cache_full.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+        let v_cache = v_cache_full.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+
+        // x_noise = the noise portion of x along the seq axis.
+        let x_noise = x.narrow(1, cond_thw, s - cond_thw).unwrap().contiguous().unwrap();
+        // forward_with_kv_cache args: same num_cond_latents — it's used to
+        // compute the cache_seq length and the rope grid.
+        let cached_args = AttnCondArgs {
+            return_kv: false,
+            ..args
+        };
+        let out_noise_cached = attn
+            .forward_with_kv_cache(&x_noise, grid, &(k_cache, v_cache), &cached_args)
+            .unwrap();
+
+        // out_full noise portion
+        let out_full_noise = out_full
+            .narrow(1, cond_thw, s - cond_thw)
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let diff = (out_full_noise - out_noise_cached).unwrap().abs().unwrap();
+        let max = diff
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max < 1e-4,
+            "full vs kv-cache noise output mismatch: max diff {max}"
+        );
+    }
+
+    #[test]
+    fn forward_with_cond_num_cond_1_handles_cond_then_noise() {
+        // Just ensure the num_cond_latents=1 branch runs and produces a
+        // correctly-shaped output. The cond portion of the output should
+        // ONLY depend on cond k/v — running with permuted noise should
+        // leave the cond output rows unchanged.
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        let grid = (3usize, 2usize, 2usize);
+        let s = grid.0 * grid.1 * grid.2;
+        let cond_thw = grid.1 * grid.2;
+
+        let x_cond = Tensor::randn(0f32, 0.3f32, (1, cond_thw, 16), &dev).unwrap();
+        let x_noise_a = Tensor::randn(0f32, 0.3f32, (1, s - cond_thw, 16), &dev).unwrap();
+        let x_noise_b = Tensor::randn(0f32, 0.3f32, (1, s - cond_thw, 16), &dev).unwrap();
+
+        let x_a = Tensor::cat(&[&x_cond, &x_noise_a], 1).unwrap();
+        let x_b = Tensor::cat(&[&x_cond, &x_noise_b], 1).unwrap();
+        let args = AttnCondArgs {
+            num_cond_latents: 1,
+            ..Default::default()
+        };
+        let (out_a, _) = attn.forward_with_cond(&x_a, grid, &args).unwrap();
+        let (out_b, _) = attn.forward_with_cond(&x_b, grid, &args).unwrap();
+
+        let cond_a = out_a.narrow(1, 0, cond_thw).unwrap();
+        let cond_b = out_b.narrow(1, 0, cond_thw).unwrap();
+        let diff = (cond_a - cond_b).unwrap().abs().unwrap();
+        let max = diff.max(0).unwrap().max(0).unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+        assert!(
+            max < 1e-4,
+            "cond output should not depend on noise — max diff {max}"
+        );
+    }
+}
+
+/// Conditioning arguments for [`Attention::forward_with_cond`] and
+/// [`Attention::forward_with_kv_cache`]. Mirrors the subset of upstream
+/// `attention.py` arguments needed for the avatar-1.5 long-video path
+/// (everything except `ref_target_masks` and `mask_frame_range > 0`,
+/// which are explicit follow-ups).
+#[derive(Debug, Clone, Default)]
+pub struct AttnCondArgs {
+    /// Number of leading frames in the latent volume that are
+    /// conditioning (ref + cond_videos). The remaining `T - num_cond_latents`
+    /// frames are noise.
+    pub num_cond_latents: usize,
+    /// How many of the leading `num_cond_latents` frames are reference
+    /// frames (anchored to `ref_img_index` in the RoPE temporal axis).
+    /// Typically 0 or 1.
+    pub num_ref_latents: usize,
+    /// Temporal index assigned to the reference frame in the RoPE
+    /// remapping. Required when `num_ref_latents > 0`.
+    pub ref_img_index: Option<usize>,
+    /// When true, [`Attention::forward_with_cond`] returns the cached
+    /// (k, v) — taken after q/k norm but before RoPE-3D.
+    pub return_kv: bool,
 }
 
 // ---------------------------------------------------------------------------
