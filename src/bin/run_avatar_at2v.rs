@@ -37,7 +37,7 @@ use caaaat_rs::modules::whisper::{
 };
 use caaaat_rs::audio_preprocess::loudness_norm;
 use caaaat_rs::pipeline::audio_to_video::{
-    generate_at2v_with_embeds, generate_avc_with_embeds,
+    generate_at2v_with_embeds, generate_avc_with_embeds_full,
 };
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt, frames_to_cond_video};
 use caaaat_rs::text_processing::Umt5Tokenizer;
@@ -74,6 +74,7 @@ struct Args {
     int8: bool,
     num_segments: usize,
     num_cond_frames: usize,
+    use_kv_cache: bool,
 }
 
 impl Args {
@@ -102,6 +103,8 @@ impl Args {
         let mut int8 = false;
         let mut num_segments: usize = 1;
         let mut num_cond_frames: usize = 13;
+        // Upstream default is `use_kv_cache=True` for generate_avc.
+        let mut use_kv_cache = true;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -181,6 +184,8 @@ impl Args {
                         .parse()
                         .context("--num-cond-frames")?;
                 }
+                "--use-kv-cache" => use_kv_cache = true,
+                "--no-kv-cache" => use_kv_cache = false,
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -262,6 +267,7 @@ impl Args {
             int8,
             num_segments,
             num_cond_frames,
+            use_kv_cache,
         })
     }
 
@@ -294,6 +300,8 @@ impl Args {
         println!("  --num-segments <N>       Number of chained avc segments (default 1; >1 enables long-video).");
         println!("                           Total frames = num_frames + (num_segments-1)*(num_frames-num_cond_frames).");
         println!("  --num-cond-frames <K>    Overlap between segments (default 13; ignored if num_segments=1).");
+        println!("  --use-kv-cache           Use KV-cache fast path for avc segments (default; upstream default).");
+        println!("  --no-kv-cache            Disable KV-cache, recompute cond K/V at every step (slower).");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -629,11 +637,19 @@ fn main() -> Result<()> {
             .context("frames_to_cond_video")?
             .to_dtype(dtype)?;
 
-        let seg_video = generate_avc_with_embeds(
+        // ref_latent + ref_img_index are deferred: extracting segment 0's
+        // first latent requires generate_at2v_with_embeds to return the
+        // latent volume alongside frames. The current avc path runs the
+        // asymmetric self-attn branch with num_ref_latents=0, which is
+        // valid (Python asserts ref_latent != None but we relax that to
+        // also cover the no-ref case correctly).
+        let seg_video = generate_avc_with_embeds_full(
             &dit,
             &vae,
             &mut scheduler,
             &cond_video_5d,
+            None, // ref_latent
+            None, // ref_img_index
             &prompt_out.prompt_embeds,
             neg_embeds,
             pos_mask,
@@ -647,13 +663,14 @@ fn main() -> Result<()> {
             args.text_cfg,
             args.audio_cfg,
             args.enhance_hf,
+            args.use_kv_cache,
             &t2v_cfg,
             &device,
             None,
             dtype,
             dtype,
         )
-        .with_context(|| format!("generate_avc_with_embeds (segment {seg_idx})"))?;
+        .with_context(|| format!("generate_avc_with_embeds_full (segment {seg_idx})"))?;
         info!(
             "segment {}/{}: avc in {:.1}s, output {:?}",
             seg_idx + 1,
