@@ -676,15 +676,186 @@ pub fn denoise_ai2v_with_cond(
     Ok(latents)
 }
 
+/// KV-cache-accelerated avc denoising. Mirrors the
+/// `pipeline_longcat_video_avatar.py:1383-1497` branch where
+/// `use_kv_cache=True` is set. Two phases:
+///
+/// 1. **Cache populate.** Run the DiT once on cond_latents only with
+///    `return_kv=true, skip_crs_attn=true`, capturing per-block
+///    (k, v) caches. Mirrors `_cache_clean_latents` (line 403).
+/// 2. **Denoising loop on noise-only latents.** At each step, the DiT
+///    sees only the noise latents (T_noise frames) plus the cached
+///    cond K/V from phase 1. Scheduler steps the full noise latents.
+///
+/// `initial_latents` here is the FULL `[ref?, cond_videos, noise]`
+/// volume. After phase 1 it's sliced to noise-only; after the loop
+/// the cond/ref prefix is re-prepended for the caller (so the return
+/// shape matches the non-cached path).
+///
+/// `raw_audio_embs` is the windowed `(B, T_total, 5, 5, audio_channel)`
+/// tensor — same as the non-cached path. The cache populate step uses
+/// a CPU-cheap zero text-embedding (skip_crs_attn=true means text isn't
+/// touched), and reuses the same raw audio_embs (the DiT will internally
+/// project it to `(B*num_cond_latents, M, C)` audio context for the
+/// cond frames; with skip_crs_attn=true the audio cross-attn is also
+/// bypassed, so the embeddings are effectively unused).
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_avc_with_kv_cache(
+    dit: &LongCatVideoAvatarTransformer3D,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    initial_latents: &Tensor,
+    raw_audio_embs: &Tensor,
+    prompt_embeds_cat: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask_cat: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs_cat: &Tensor,
+    audio_uncond: &Tensor,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    dit_dtype: DType,
+    num_cond_latents: usize,
+    num_ref_latents: usize,
+    ref_img_index: Option<usize>,
+) -> Result<Tensor> {
+    let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
+    let num_steps = timesteps_host.len();
+    let span = info_span!(
+        "denoise_avc_with_kv_cache",
+        num_steps,
+        text_guidance_scale,
+        audio_guidance_scale,
+        num_cond_latents,
+        num_ref_latents,
+    );
+    let _enter = span.enter();
+
+    let b = initial_latents.dim(0)?;
+    let n_t = initial_latents.dim(2)?;
+    if num_cond_latents >= n_t {
+        candle_core::bail!(
+            "denoise_avc_with_kv_cache: num_cond_latents ({num_cond_latents}) must be < n_t ({n_t})"
+        );
+    }
+
+    // --- Phase 1: cache populate -------------------------------------
+    // Slice cond_latents = initial_latents[:, :, :num_cond_latents].
+    let cond_latents = initial_latents
+        .narrow(2, 0, num_cond_latents)?
+        .contiguous()?
+        .to_dtype(dit_dtype)?;
+    // Timestep tensor (B, num_cond_latents) all zeros.
+    let timestep_zero =
+        Tensor::zeros((b, num_cond_latents), dit_dtype, initial_latents.device())?;
+    // Empty text embeds — same shape as positive prompt embeds, all zero.
+    // Use negative_prompt_embeds as the shape template (B, 1, M, C).
+    let empty_text = negative_prompt_embeds.zeros_like()?.to_dtype(dit_dtype)?;
+    // Audio embs is the FULL windowed audio (B, T_total, 5, 5, C). The
+    // DiT prepare_audio_hidden_states takes the last N_t entries — for
+    // the cache populate with N_t=num_cond_latents that's the front of
+    // the audio. With skip_crs_attn=true the audio cross-attn is
+    // skipped, so the audio_embs slice content is irrelevant; we just
+    // need a tensor with enough temporal extent for prepare_audio_*.
+    let cache_args = crate::modules::avatar::dit::DitCondArgs {
+        num_cond_latents,
+        num_ref_latents,
+        ref_img_index,
+        kv_cache_dict: None,
+        return_kv: true,
+        skip_crs_attn: true,
+    };
+    let (_, kv_cache_dict) = dit.forward_with_cond(
+        &cond_latents,
+        &timestep_zero,
+        &empty_text,
+        None,
+        raw_audio_embs,
+        &cache_args,
+    )?;
+    let kv_cache_dict = kv_cache_dict.ok_or_else(|| {
+        candle_core::Error::Msg(
+            "denoise_avc_with_kv_cache: DiT did not return kv_cache_dict despite return_kv=true".into(),
+        )
+    })?;
+
+    // --- Phase 2: denoising on noise-only latents --------------------
+    // latents starts as the noise portion only.
+    let noise_t = n_t - num_cond_latents;
+    let mut latents_noise = initial_latents
+        .narrow(2, num_cond_latents, noise_t)?
+        .contiguous()?;
+
+    let denoise_args = crate::modules::avatar::dit::DitCondArgs {
+        num_cond_latents,
+        num_ref_latents,
+        ref_img_index,
+        kv_cache_dict: Some(&kv_cache_dict),
+        return_kv: false,
+        skip_crs_attn: false,
+    };
+
+    for (i, &t) in timesteps_host.iter().enumerate() {
+        debug!(step = i, t = t, "denoise_avc_with_kv_cache step");
+
+        // First pass: doubled batch (uncond_text, cond) with audio.
+        let latent_2b = Tensor::cat(&[&latents_noise, &latents_noise], 0)?.to_dtype(dit_dtype)?;
+        // Per-frame timestep (2B, noise_t) — uniform t across all noise
+        // frames (no cond zeroing in the cached path; cond isn't in
+        // `latents` anymore).
+        let t_per_frame_2b =
+            (Tensor::ones((2 * b, noise_t), dit_dtype, latents_noise.device())? * t as f64)?;
+        let (noise_2b, _) = dit.forward_with_cond(
+            &latent_2b,
+            &t_per_frame_2b,
+            prompt_embeds_cat,
+            prompt_attention_mask_cat,
+            audio_embs_cat,
+            &denoise_args,
+        )?;
+        let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
+        let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
+
+        // Second pass: fully-unconditional (neg prompt + zero audio).
+        let latent_b = latents_noise.to_dtype(dit_dtype)?;
+        let t_per_frame_b =
+            (Tensor::ones((b, noise_t), dit_dtype, latents_noise.device())? * t as f64)?;
+        let (n_uncond, _) = dit.forward_with_cond(
+            &latent_b,
+            &t_per_frame_b,
+            negative_prompt_embeds,
+            negative_prompt_attention_mask,
+            audio_uncond,
+            &denoise_args,
+        )?;
+        let n_uncond = n_uncond.to_dtype(DType::F32)?;
+
+        // Dual-CFG mix (same as non-cached path).
+        let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
+        let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
+        let n_pred = ((n_uncond + text_term)? + audio_term)?;
+        let neg_noise = n_pred.neg()?;
+
+        // Full scheduler step on the noise latents (no cond pinning).
+        latents_noise = scheduler.step(&neg_noise, t, &latents_noise)?;
+    }
+
+    // Re-prepend the original cond/ref prefix so the returned tensor
+    // has the same temporal extent as `initial_latents`. The caller's
+    // ref-prefix-trim logic still works downstream.
+    let cond_prefix = initial_latents
+        .narrow(2, 0, num_cond_latents)?
+        .contiguous()?;
+    Tensor::cat(&[&cond_prefix, &latents_noise], 2)
+}
+
 // ---------------------------------------------------------------------------
 // generate_avc: video continuation. The trailing `num_cond_frames` of an
 // input video are VAE-encoded into `num_cond_latents` conditioning latent
 // frames and pinned at the head of the latent volume; the rest is
 // noise-initialized and denoised exactly like ai2v with `num_cond_latents > 1`.
 //
-// Mirrors `pipeline_longcat_video_avatar.py:1152-1516` (without
-// `use_kv_cache`, `ref_latent`, `ref_target_masks`, `use_vcond` —
-// see scope notes on the function).
+// Mirrors `pipeline_longcat_video_avatar.py:1152-1516`. The `use_kv_cache`
+// path is in [`denoise_avc_with_kv_cache`].
 // ---------------------------------------------------------------------------
 
 /// End-to-end `generate_avc` (audio + prior video frames → continued video).
@@ -704,11 +875,11 @@ pub fn denoise_ai2v_with_cond(
 /// embeddings come pre-encoded, `audio_embs` is the windowed
 /// `(B, T_audio, 5, 5, audio_channel)` tensor, etc.
 ///
-/// **Scope gap vs. the Python pipeline:** drops `use_kv_cache` (the
-/// avatar DiT doesn't yet implement KV cache), `ref_latent` (long-video
-/// reference-image insertion), `ref_target_masks` (multitalk-mode CFG),
-/// and `use_vcond` (the rarely-used "keep random noise in the cond
-/// slot" path). These land separately when needed.
+/// **Scope gap vs. the Python pipeline:** drops `ref_target_masks`
+/// (multitalk-mode CFG) and `use_vcond` (the rarely-used "keep random
+/// noise in the cond slot" path). `ref_latent` and `use_kv_cache` are
+/// supported via [`generate_avc_with_embeds_ref`] and
+/// [`generate_avc_with_embeds_full`].
 #[allow(clippy::too_many_arguments)]
 pub fn generate_avc_with_embeds(
     dit: &LongCatVideoAvatarTransformer3D,
@@ -777,6 +948,13 @@ pub fn generate_avc_with_embeds(
 ///
 /// Mirrors `pipeline_longcat_video_avatar.py:1373-1377` + the ref-latent
 /// concat at line 1377.
+///
+/// `use_kv_cache=true` activates the upstream `use_kv_cache=True` path:
+/// the cond+ref latents are pre-encoded once into a per-block
+/// `kv_cache_dict` via a `skip_crs_attn=true, return_kv=true` warm-up
+/// call, then the denoising loop runs on noise-only latents and
+/// supplies the cache. Mirrors `_cache_clean_latents` +
+/// `pipeline_longcat_video_avatar.py:1383-1497`.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_avc_with_embeds_ref(
     dit: &LongCatVideoAvatarTransformer3D,
@@ -798,6 +976,65 @@ pub fn generate_avc_with_embeds_ref(
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
     enhance_hf: bool,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
+) -> Result<Tensor> {
+    generate_avc_with_embeds_full(
+        dit,
+        vae,
+        scheduler,
+        cond_video_5d,
+        ref_latent,
+        ref_img_index,
+        prompt_embeds,
+        negative_prompt_embeds,
+        prompt_attention_mask,
+        negative_prompt_attention_mask,
+        audio_embs,
+        height,
+        width,
+        num_frames,
+        num_cond_frames,
+        num_inference_steps,
+        text_guidance_scale,
+        audio_guidance_scale,
+        enhance_hf,
+        false, // use_kv_cache
+        cfg,
+        device,
+        initial_latents,
+        dit_dtype,
+        vae_dtype,
+    )
+}
+
+/// Full `generate_avc` with all knobs exposed, including `use_kv_cache`
+/// for the `_cache_clean_latents` fast path.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_avc_with_embeds_full(
+    dit: &LongCatVideoAvatarTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    cond_video_5d: &Tensor,
+    ref_latent: Option<&Tensor>,
+    ref_img_index: Option<usize>,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_cond_frames: usize,
+    num_inference_steps: usize,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    enhance_hf: bool,
+    use_kv_cache: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -961,27 +1198,50 @@ pub fn generate_avc_with_embeds_ref(
         _ => None,
     };
 
-    // 5. Reuse `denoise_ai2v_with_cond` — it threads num_ref_latents and
-    //    ref_img_index through to the avatar DiT's asymmetric self-attn
-    //    branches. avc is ai2v with num_cond_latents > 1, optionally with
-    //    a ref anchor.
-    let mut final_latents = denoise_ai2v_with_cond(
-        dit,
-        scheduler,
-        &latents,
-        &prompt_embeds_cat,
-        &neg_prompt_embeds_dit,
-        prompt_attention_mask_cat.as_ref(),
-        negative_prompt_attention_mask,
-        &audio_embs_cat,
-        &audio_uncond,
-        text_guidance_scale,
-        audio_guidance_scale,
-        dit_dtype,
-        num_cond_latents,
-        num_ref_latents,
-        ref_img_idx,
-    )?;
+    // 5. Run the denoising loop. With `use_kv_cache=true` we run
+    //    `denoise_avc_with_kv_cache` which pre-populates a per-block
+    //    KV cache from the cond+ref latents and then loops over noise
+    //    only. Otherwise we run `denoise_ai2v_with_cond` which keeps
+    //    the cond latents pinned in `latents` and uses the asymmetric
+    //    self-attention branches at each step.
+    let mut final_latents = if use_kv_cache {
+        denoise_avc_with_kv_cache(
+            dit,
+            scheduler,
+            &latents,
+            audio_embs,
+            &prompt_embeds_cat,
+            &neg_prompt_embeds_dit,
+            prompt_attention_mask_cat.as_ref(),
+            negative_prompt_attention_mask,
+            &audio_embs_cat,
+            &audio_uncond,
+            text_guidance_scale,
+            audio_guidance_scale,
+            dit_dtype,
+            num_cond_latents,
+            num_ref_latents,
+            ref_img_idx,
+        )?
+    } else {
+        denoise_ai2v_with_cond(
+            dit,
+            scheduler,
+            &latents,
+            &prompt_embeds_cat,
+            &neg_prompt_embeds_dit,
+            prompt_attention_mask_cat.as_ref(),
+            negative_prompt_attention_mask,
+            &audio_embs_cat,
+            &audio_uncond,
+            text_guidance_scale,
+            audio_guidance_scale,
+            dit_dtype,
+            num_cond_latents,
+            num_ref_latents,
+            ref_img_idx,
+        )?
+    };
 
     // After denoising, drop the ref-frame prefix before VAE decode
     // (pipeline_longcat_video_avatar.py:1493-1495).
