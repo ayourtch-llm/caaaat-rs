@@ -294,6 +294,7 @@ pub fn generate_t2v_with_embeds(
     num_inference_steps: usize,
     guidance_scale: f64,
     use_distill: bool,
+    enhance_hf: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -305,12 +306,22 @@ pub fn generate_t2v_with_embeds(
             "generate_t2v_with_embeds: use_distill=true is not yet supported (LoRA + distill schedule pending)"
         );
     }
+    if use_distill && enhance_hf {
+        candle_core::bail!(
+            "generate_t2v_with_embeds: use_distill and enhance_hf cannot both be true \
+             (matches upstream assertion in pipeline_longcat_video.py:906)"
+        );
+    }
 
     let batch_size = prompt_embeds.dim(0)?;
 
-    // 1. Scheduler timesteps (non-distill linspace).
+    // 1. Scheduler timesteps (non-distill linspace), optionally
+    //    augmented with the upstream `enhance_hf` low-noise tail.
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+    if enhance_hf {
+        scheduler.enhance_hf(500.0, 0.0, 10, device)?;
+    }
 
     // 2. Prepare initial latents.
     let latents = match initial_latents {

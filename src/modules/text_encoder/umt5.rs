@@ -40,6 +40,24 @@ pub struct Umt5EncoderConfig {
     pub layer_norm_eps: f64,
 }
 
+impl Umt5EncoderConfig {
+    /// Defaults from `google/umt5-xxl` (also
+    /// `meituan-longcat/LongCat-Video/text_encoder/config.json`).
+    pub fn umt5_xxl() -> Self {
+        Self {
+            vocab_size: 256_384,
+            d_model: 4096,
+            d_kv: 64,
+            n_heads: 64,
+            d_ff: 10_240,
+            num_layers: 24,
+            num_buckets: 32,
+            max_distance: 128,
+            layer_norm_eps: 1e-6,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Umt5EncoderStack {
     embed_tokens: Embedding,

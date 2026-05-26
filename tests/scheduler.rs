@@ -96,3 +96,58 @@ fn step_loop_n8() {
         assert_allclose(&got, &expected, 1e-5, 1e-5, &format!("{rel}/step{i}"));
     }
 }
+
+/// Unit test for `enhance_hf`: reproduces the upstream's
+/// `filter(t > 500) + linspace(500, 0, 10, endpoint=False)` augmentation
+/// against the hand-computed expected output.
+#[test]
+fn enhance_hf_shape_and_values() {
+    let device = Device::Cpu;
+    let mut sch = make();
+    // Start with 20 inference steps so we have some > 500 (early
+    // schedule timesteps are typically near num_train_timesteps=1000).
+    sch.set_timesteps(20, None, &device).expect("set_timesteps");
+    let before_ts: Vec<f32> = sch.timesteps.to_vec1::<f32>().expect("before ts");
+
+    sch.enhance_hf(500.0, 0.0, 10, &device).expect("enhance_hf");
+
+    let after_ts: Vec<f32> = sch.timesteps.to_vec1::<f32>().expect("after ts");
+    let after_sg: Vec<f32> = sch.sigmas.to_vec1::<f32>().expect("after sg");
+
+    let kept: Vec<f32> = before_ts.iter().copied().filter(|&t| t > 500.0).collect();
+    let expected_tail: Vec<f32> = (0..10).map(|i| 500.0 - 50.0 * i as f32).collect();
+    let mut expected_ts: Vec<f32> = kept.clone();
+    expected_ts.extend(&expected_tail);
+
+    assert_eq!(
+        after_ts.len(),
+        expected_ts.len(),
+        "expected {} timesteps, got {}",
+        expected_ts.len(),
+        after_ts.len()
+    );
+    for (i, (&a, &e)) in after_ts.iter().zip(expected_ts.iter()).enumerate() {
+        assert!(
+            (a - e).abs() < 1e-4,
+            "timesteps[{i}] = {a}, expected {e}"
+        );
+    }
+
+    // Sigmas = timesteps / 1000, with a trailing 0.
+    assert_eq!(after_sg.len(), expected_ts.len() + 1);
+    for (i, &s) in after_sg.iter().enumerate() {
+        let expected_s = if i == after_sg.len() - 1 {
+            0.0
+        } else {
+            expected_ts[i] / 1000.0
+        };
+        assert!(
+            (s - expected_s).abs() < 1e-6,
+            "sigmas[{i}] = {s}, expected {expected_s}"
+        );
+    }
+
+    // Last tail value before the trailing 0 should be 50.0 (since
+    // linspace(500, 0, 10, endpoint=False) = [500, 450, 400, ..., 50]).
+    assert!((after_ts[after_ts.len() - 1] - 50.0).abs() < 1e-4);
+}

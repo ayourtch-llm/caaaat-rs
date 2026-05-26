@@ -106,6 +106,69 @@ impl FlowMatchEulerDiscreteScheduler {
         Ok(())
     }
 
+    /// Apply the upstream `enhance_hf` schedule augmentation: keep all
+    /// configured timesteps strictly greater than `tail_uniform_start`
+    /// (default 500), then append a uniform-spaced tail of
+    /// `num_tail_uniform_steps` timesteps from `tail_uniform_start` down
+    /// to `tail_uniform_end` (default 0, endpoint excluded when 0).
+    /// Mirrors `pipeline_longcat_video.py:984-993` and
+    /// `pipeline_longcat_video_avatar.py:1327-1336`.
+    ///
+    /// Must be called *after* `set_timesteps`. Resets `step_index` so
+    /// `step` can index into the new schedule. Sigmas are updated to
+    /// `cat([timesteps / num_train_timesteps, zeros(1)])` to match the
+    /// upstream `self.scheduler.sigmas = torch.cat([timesteps / 1000, ...])`.
+    pub fn enhance_hf(
+        &mut self,
+        tail_uniform_start: f32,
+        tail_uniform_end: f32,
+        num_tail_uniform_steps: usize,
+        device: &Device,
+    ) -> Result<()> {
+        // Filter to keep only timesteps strictly > tail_uniform_start.
+        let mut new_ts: Vec<f32> = self
+            .timesteps_host
+            .iter()
+            .copied()
+            .filter(|&t| t > tail_uniform_start)
+            .collect();
+
+        // Append the uniform tail. numpy.linspace(start, end, n,
+        // endpoint=(end != 0)) — when end is exactly 0, endpoint is
+        // False (so the last value is one step before 0).
+        let endpoint = tail_uniform_end != 0.0;
+        let tail = if num_tail_uniform_steps == 0 {
+            Vec::new()
+        } else if num_tail_uniform_steps == 1 {
+            vec![tail_uniform_start]
+        } else if endpoint {
+            let step =
+                (tail_uniform_end - tail_uniform_start) / (num_tail_uniform_steps as f32 - 1.0);
+            (0..num_tail_uniform_steps)
+                .map(|i| tail_uniform_start + step * i as f32)
+                .collect()
+        } else {
+            // endpoint=False: linspace excludes the final value.
+            let step = (tail_uniform_end - tail_uniform_start) / num_tail_uniform_steps as f32;
+            (0..num_tail_uniform_steps)
+                .map(|i| tail_uniform_start + step * i as f32)
+                .collect()
+        };
+        new_ts.extend(tail);
+
+        // Rebuild sigmas: timesteps / num_train_timesteps, with a trailing 0.
+        let n_train = self.num_train_timesteps as f32;
+        let mut new_sigmas: Vec<f32> = new_ts.iter().map(|&t| t / n_train).collect();
+        new_sigmas.push(0.0);
+
+        self.timesteps = Tensor::from_vec(new_ts.clone(), new_ts.len(), device)?;
+        self.sigmas = Tensor::from_vec(new_sigmas.clone(), new_sigmas.len(), device)?;
+        self.timesteps_host = new_ts;
+        self.sigmas_host = new_sigmas;
+        self.step_index = None;
+        Ok(())
+    }
+
     /// One Euler step: `prev_sample = sample + (sigma_next - sigma) * model_output`.
     /// `timestep` is the scalar timestep value (as returned by iterating
     /// `self.timesteps`); it's used only to find the step index on the

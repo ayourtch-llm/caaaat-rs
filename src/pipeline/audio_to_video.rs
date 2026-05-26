@@ -71,11 +71,6 @@ pub fn generate_at2v_with_embeds(
     scheduler: &mut FlowMatchEulerDiscreteScheduler,
     prompt_embeds: &Tensor,
     negative_prompt_embeds: &Tensor,
-    // Reserved for the eventual avatar-DiT mask plumbing — see module
-    // docstring. The orchestrator accepts the masks (so call sites are
-    // future-proof) but currently asserts that callers pass `None` if
-    // the DiT doesn't consume them, to avoid silently dropping a mask
-    // the caller expected to take effect.
     prompt_attention_mask: Option<&Tensor>,
     negative_prompt_attention_mask: Option<&Tensor>,
     audio_embs: &Tensor,
@@ -85,6 +80,11 @@ pub fn generate_at2v_with_embeds(
     num_inference_steps: usize,
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
+    // When true, applies the upstream `enhance_hf` schedule augmentation
+    // after `set_timesteps`: keep timesteps > 500, then append a 10-step
+    // uniform tail from 500 down to (just before) 0. Python default is
+    // True for at2v/ai2v/avc. Set false for tiny smoke tests.
+    enhance_hf: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -115,9 +115,13 @@ pub fn generate_at2v_with_embeds(
         );
     }
 
-    // Scheduler timesteps — same linspace as t2v.
+    // Scheduler timesteps — same linspace as t2v, optionally enhanced
+    // with the Python-default `enhance_hf` low-noise tail.
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+    if enhance_hf {
+        scheduler.enhance_hf(500.0, 0.0, 10, device)?;
+    }
 
     // Initial latents.
     let latents = match initial_latents {
@@ -323,6 +327,7 @@ pub fn generate_ai2v_with_embeds(
     num_inference_steps: usize,
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
+    enhance_hf: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -430,9 +435,12 @@ pub fn generate_ai2v_with_embeds(
     let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
     let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
 
-    // 4. Scheduler timesteps.
+    // 4. Scheduler timesteps (with optional enhance_hf augmentation).
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+    if enhance_hf {
+        scheduler.enhance_hf(500.0, 0.0, 10, device)?;
+    }
 
     // Doubled mask for the dual-batch DiT call (same shape contract
     // as at2v).
@@ -641,6 +649,7 @@ pub fn generate_avc_with_embeds(
     num_inference_steps: usize,
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
+    enhance_hf: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -760,9 +769,12 @@ pub fn generate_avc_with_embeds(
     let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
     let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
 
-    // 4. Scheduler timesteps.
+    // 4. Scheduler timesteps (with optional enhance_hf augmentation).
     let sigmas = t2v_sigmas_linspace(num_inference_steps);
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
+    if enhance_hf {
+        scheduler.enhance_hf(500.0, 0.0, 10, device)?;
+    }
 
     // Doubled mask for the dual-batch DiT call (same shape contract
     // as at2v/ai2v).

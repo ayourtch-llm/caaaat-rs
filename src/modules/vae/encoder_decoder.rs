@@ -327,6 +327,25 @@ impl AutoencoderKLWanConfig {
         v.reverse();
         v
     }
+
+    /// Defaults from `meituan-longcat/LongCat-Video/vae/config.json` —
+    /// the shipped `AutoencoderKLWan` (Wan 2.1) VAE that the LongCat
+    /// pipeline uses for both the main DiT and the avatar variant.
+    pub fn longcat() -> Self {
+        Self {
+            base_dim: 96,
+            decoder_base_dim: Some(96),
+            z_dim: 16,
+            dim_mult: vec![1, 2, 4, 4],
+            num_res_blocks: 2,
+            attn_scales: vec![],
+            temperal_downsample: vec![false, true, true],
+            in_channels: 3,
+            out_channels: 3,
+            patch_size: None,
+            is_residual: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
