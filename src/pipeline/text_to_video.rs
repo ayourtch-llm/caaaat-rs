@@ -60,6 +60,62 @@ pub fn t2v_sigmas_linspace(num_inference_steps: usize) -> Vec<f32> {
     (0..n).map(|i| 1.0 + step * i as f32).collect()
 }
 
+/// Distillation-mode sigma schedule for the avatar-v1.5 path. Matches
+/// the upstream `get_timesteps_sigmas(use_distill=True,
+/// model_type="avatar-v1.5")` in
+/// `pipeline_longcat_video_avatar.py:381-388`:
+///
+///   distill_indices = arange(1, K+1) * (N // K)            # K = num_distill_sample_steps
+///   distill_indices = N - distill_indices                  # = [N-N/K, N-2N/K, ..., 0]
+///   sigmas_full = flip(linspace(0, 1, N))                  # [1.0, ..., 0.0]
+///   sigmas = flip(sigmas_full[distill_indices])
+///
+/// For the shipped v1.5 default `K = num_inference_steps = 8` and
+/// `N = 1000` this resolves to `[1.0, 0.875, 0.75, 0.625, 0.5, 0.375,
+/// 0.25, 0.125]` — 8 evenly-spaced sigmas, the distilled DMD2 schedule.
+///
+/// `num_distill_sample_steps` is the official K value (8 for v1.5);
+/// `num_train_timesteps` is 1000 for the shipped scheduler.
+pub fn avatar_v15_distill_sigmas(
+    num_inference_steps: usize,
+    num_distill_sample_steps: usize,
+    num_train_timesteps: usize,
+) -> Vec<f32> {
+    // For the v1.5 path Python uses num_inference_steps == num_distill_sample_steps,
+    // so the `inference_indices` interpolation degenerates to identity. The
+    // distill_indices computation is the load-bearing piece.
+    let k = num_distill_sample_steps.max(1);
+    let n = num_train_timesteps.max(1) as i64;
+    let step_n_over_k = n / k as i64;
+    // distill_indices = arange(1, K+1) * (N//K), then N - that
+    let raw: Vec<i64> = (1..=k as i64).map(|i| n - i * step_n_over_k).collect();
+    // sigmas_full = flip(linspace(0, 1, N)) = [1, (N-1)/(N-1), (N-2)/(N-1), ..., 0]
+    // sigmas_full[k] = (N - 1 - k) / (N - 1)
+    let denom = (n - 1).max(1) as f32;
+    let picked: Vec<f32> = raw
+        .iter()
+        .map(|&idx| ((n - 1 - idx) as f32) / denom)
+        .collect();
+    // flip
+    let mut sigmas: Vec<f32> = picked.into_iter().rev().collect();
+    // If the caller asked for a different num_inference_steps than K,
+    // resample via the upstream's `inference_indices = np.linspace(0, K,
+    // num=sampling_steps, endpoint=False).floor().int64()` and index into
+    // distill_indices then flip. For the avatar-v1.5 path the caller
+    // typically passes num_inference_steps == K so this branch is a
+    // no-op; included for completeness.
+    if num_inference_steps != k {
+        let mut resampled = Vec::with_capacity(num_inference_steps);
+        for i in 0..num_inference_steps {
+            let idx = ((i as f64) * k as f64 / num_inference_steps as f64).floor() as usize;
+            let idx = idx.min(k - 1);
+            resampled.push(sigmas[idx]);
+        }
+        sigmas = resampled;
+    }
+    sigmas
+}
+
 /// Prepare the initial random latents for t2v. Uses candle's device RNG;
 /// for deterministic noise, call `device.set_seed(seed)` before this.
 ///

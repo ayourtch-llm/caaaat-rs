@@ -61,6 +61,7 @@ struct Args {
     audio_cfg: f64,
     device: String,
     enhance_hf: bool,
+    use_distill: bool,
     max_sequence_length: usize,
     skip_loudness_norm: bool,
 }
@@ -83,6 +84,7 @@ impl Args {
         let mut audio_cfg: f64 = 4.0;
         let mut device = "cpu".to_string();
         let mut enhance_hf = true;
+        let mut use_distill = false;
         let mut max_sequence_length: usize = 512;
         let mut skip_loudness_norm = false;
 
@@ -122,6 +124,13 @@ impl Args {
                     device = iter.next().ok_or_else(|| anyhow!("--device requires value"))?
                 }
                 "--no-enhance-hf" => enhance_hf = false,
+                "--use-distill" => {
+                    use_distill = true;
+                    enhance_hf = false;
+                    text_cfg = 1.0;
+                    audio_cfg = 1.0;
+                    steps = 8;
+                }
                 "--max-sequence-length" => {
                     max_sequence_length =
                         iter.next().unwrap_or_default().parse().context("--max-sequence-length")?
@@ -154,6 +163,7 @@ impl Args {
             audio_cfg,
             device,
             enhance_hf,
+            use_distill,
             max_sequence_length,
             skip_loudness_norm,
         })
@@ -177,6 +187,9 @@ impl Args {
         println!("  --audio-cfg <F>          Audio guidance scale (default: 4.0)");
         println!("  --device <cpu|cuda>      Compute device (default: cpu)");
         println!("  --no-enhance-hf          Disable enhance_hf schedule augmentation");
+        println!("  --use-distill            Use avatar-v1.5 distillation schedule (8-step DMD2);");
+        println!("                           also disables enhance_hf and sets text/audio cfg=1.0");
+        println!("                           (note: DMD LoRA weights not yet loaded — see tmp/.../lora/)");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -417,6 +430,7 @@ fn main() -> Result<()> {
         args.text_cfg,
         args.audio_cfg,
         args.enhance_hf,
+        args.use_distill,
         &t2v_cfg,
         &device,
         None,

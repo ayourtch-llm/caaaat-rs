@@ -151,3 +151,22 @@ fn enhance_hf_shape_and_values() {
     // linspace(500, 0, 10, endpoint=False) = [500, 450, 400, ..., 50]).
     assert!((after_ts[after_ts.len() - 1] - 50.0).abs() < 1e-4);
 }
+
+/// Distill sigmas for the avatar-v1.5 path. Numeric reference computed
+/// by the Python pipeline (`get_timesteps_sigmas(8, use_distill=True,
+/// model_type="avatar-v1.5")` against the LongCat 1000-step scheduler).
+#[test]
+fn avatar_v15_distill_sigmas_k8() {
+    use caaaat_rs::pipeline::text_to_video::avatar_v15_distill_sigmas;
+    let sigmas = avatar_v15_distill_sigmas(8, 8, 1000);
+    let expected = [
+        1.000000, 0.874875, 0.749750, 0.624625, 0.499499, 0.374374, 0.249249, 0.124124,
+    ];
+    assert_eq!(sigmas.len(), expected.len());
+    for (i, (&got, &exp)) in sigmas.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-5,
+            "distill sigma[{i}] = {got}, expected {exp}"
+        );
+    }
+}

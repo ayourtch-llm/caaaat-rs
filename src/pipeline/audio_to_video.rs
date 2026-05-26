@@ -85,6 +85,13 @@ pub fn generate_at2v_with_embeds(
     // uniform tail from 500 down to (just before) 0. Python default is
     // True for at2v/ai2v/avc. Set false for tiny smoke tests.
     enhance_hf: bool,
+    // When true, use the avatar-v1.5 distillation sigma schedule (DMD2
+    // 8-step) instead of the standard linspace. The avatar-1.5 README
+    // says "--use_distill is required" with this checkpoint; the
+    // accompanying DMD LoRA weights still need separate loading via
+    // `merge_lora_into_weights` (not done by this orchestrator).
+    // Mutually exclusive with enhance_hf.
+    use_distill: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -114,10 +121,25 @@ pub fn generate_at2v_with_embeds(
              negative_prompt_attention_mask must both be Some or both None"
         );
     }
+    if use_distill && enhance_hf {
+        candle_core::bail!(
+            "generate_at2v_with_embeds: use_distill and enhance_hf are mutually exclusive \
+             (matches upstream assertion pipeline_longcat_video_avatar.py:1243)"
+        );
+    }
 
-    // Scheduler timesteps — same linspace as t2v, optionally enhanced
-    // with the Python-default `enhance_hf` low-noise tail.
-    let sigmas = t2v_sigmas_linspace(num_inference_steps);
+    // Scheduler timesteps — distill (avatar-v1.5 DMD2) or standard
+    // linspace, optionally enhanced with the Python-default `enhance_hf`
+    // low-noise tail.
+    let sigmas = if use_distill {
+        crate::pipeline::text_to_video::avatar_v15_distill_sigmas(
+            num_inference_steps,
+            num_inference_steps, // for v1.5 the demo sets K = num_inference_steps = 8
+            scheduler.num_train_timesteps,
+        )
+    } else {
+        t2v_sigmas_linspace(num_inference_steps)
+    };
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
     if enhance_hf {
         scheduler.enhance_hf(500.0, 0.0, 10, device)?;

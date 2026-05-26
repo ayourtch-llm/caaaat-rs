@@ -320,6 +320,7 @@ fn smoke_avatar_at2v_1_step_real_weights() {
         4.0,
         4.0,
         false, // enhance_hf — skipped for the 1-step smoke (no t > 500 anyway)
+        false, // use_distill — standard linspace sigmas
         &t2v_cfg,
         &device,
         None,
