@@ -143,11 +143,13 @@ impl Args {
                 }
                 "--no-enhance-hf" => enhance_hf = false,
                 "--use-distill" => {
+                    // Just set the flag; the v1.5 distill defaults are
+                    // applied after the argv loop completes so later
+                    // --steps / --text-cfg / --audio-cfg flags can't
+                    // silently override them. Matches the upstream
+                    // run_demo_avatar_single_audio_to_video.py post-parse
+                    // reset (codex #1 found order-dependent override bug).
                     use_distill = true;
-                    enhance_hf = false;
-                    text_cfg = 1.0;
-                    audio_cfg = 1.0;
-                    steps = 8;
                 }
                 "--max-sequence-length" => {
                     max_sequence_length =
@@ -196,6 +198,16 @@ impl Args {
 
         let prompt = prompt.ok_or_else(|| anyhow!("--prompt is required"))?;
         let wav = wav.ok_or_else(|| anyhow!("--wav is required"))?;
+
+        // Post-parse: apply the v1.5 distill invariants AFTER the argv
+        // loop, so later flags can't override them silently. Matches
+        // upstream run_demo_avatar_single_audio_to_video.py:71 reset.
+        if use_distill {
+            enhance_hf = false;
+            text_cfg = 1.0;
+            audio_cfg = 1.0;
+            steps = 8;
+        }
 
         // `--use-distill` implies the DMD LoRA: if no explicit --lora-path
         // was given, default to the bundled `lora/dmd_lora.safetensors`.
@@ -663,6 +675,7 @@ fn main() -> Result<()> {
             args.text_cfg,
             args.audio_cfg,
             args.enhance_hf,
+            args.use_distill,
             args.use_kv_cache,
             &t2v_cfg,
             &device,

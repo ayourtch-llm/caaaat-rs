@@ -925,6 +925,7 @@ pub fn generate_avc_with_embeds(
         text_guidance_scale,
         audio_guidance_scale,
         enhance_hf,
+        false, // use_distill
         cfg,
         device,
         initial_latents,
@@ -976,6 +977,7 @@ pub fn generate_avc_with_embeds_ref(
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
     enhance_hf: bool,
+    use_distill: bool,
     cfg: &T2VConfig,
     device: &Device,
     initial_latents: Option<&Tensor>,
@@ -1002,6 +1004,7 @@ pub fn generate_avc_with_embeds_ref(
         text_guidance_scale,
         audio_guidance_scale,
         enhance_hf,
+        use_distill,
         false, // use_kv_cache
         cfg,
         device,
@@ -1034,6 +1037,7 @@ pub fn generate_avc_with_embeds_full(
     text_guidance_scale: f64,
     audio_guidance_scale: f64,
     enhance_hf: bool,
+    use_distill: bool,
     use_kv_cache: bool,
     cfg: &T2VConfig,
     device: &Device,
@@ -1041,6 +1045,12 @@ pub fn generate_avc_with_embeds_full(
     dit_dtype: DType,
     vae_dtype: DType,
 ) -> Result<Tensor> {
+    if use_distill && enhance_hf {
+        candle_core::bail!(
+            "generate_avc_with_embeds_full: use_distill and enhance_hf are mutually exclusive \
+             (matches upstream assertion pipeline_longcat_video_avatar.py:1243)"
+        );
+    }
     let batch_size = prompt_embeds.dim(0)?;
     if negative_prompt_embeds.dim(0)? != batch_size {
         candle_core::bail!(
@@ -1184,8 +1194,21 @@ pub fn generate_avc_with_embeds_full(
     let neg_prompt_embeds_dit = negative_prompt_embeds.to_dtype(dit_dtype)?;
     let audio_uncond = audio_embs.zeros_like()?.to_dtype(dit_dtype)?;
 
-    // 4. Scheduler timesteps (with optional enhance_hf augmentation).
-    let sigmas = t2v_sigmas_linspace(num_inference_steps);
+    // 4. Scheduler timesteps. Distill (avatar-v1.5 DMD2) or linspace,
+    //    optionally augmented with the enhance_hf low-noise tail.
+    //    Upstream run_demo_avatar_single_audio_to_video.py:336 passes
+    //    use_distill on every avc segment; codex review caught us using
+    //    linspace unconditionally here (silent divergence from the at2v
+    //    segment 0 when --use-distill is set).
+    let sigmas = if use_distill {
+        crate::pipeline::text_to_video::avatar_v15_distill_sigmas(
+            num_inference_steps,
+            num_inference_steps,
+            scheduler.num_train_timesteps,
+        )
+    } else {
+        t2v_sigmas_linspace(num_inference_steps)
+    };
     scheduler.set_timesteps(num_inference_steps, Some(&sigmas), device)?;
     if enhance_hf {
         scheduler.enhance_hf(500.0, 0.0, 10, device)?;
