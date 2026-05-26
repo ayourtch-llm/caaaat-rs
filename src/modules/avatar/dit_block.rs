@@ -264,13 +264,17 @@ impl LongCatAvatarSingleStreamBlock {
         } else {
             args.num_cond_latents
         };
-        // SingleStreamAttention sees the FULL latent_shape temporal extent.
-        // In the cached path that's still t_block (which equals T_noise).
-        let full_t_for_audio = if args.kv_cache.is_some() {
-            t_block + args.num_cond_latents
-        } else {
-            t_block
-        };
+        // SingleStreamAttention's `n_t` is the temporal extent of the
+        // input `x` (and the audio cond), NOT the full T_total grid.
+        // In the cached path that's T_noise; in the non-cached path
+        // it's T_full. `t_block` already equals the correct value in
+        // both cases (it's `x.dim(2)/patch_size[0]` from the DiT level).
+        // The earlier `t_block + num_cond_latents` over-counted in the
+        // cached path because the audio context tokens were prepared
+        // with `prepare_audio_hidden_states(..., n_t=T_noise)`, so the
+        // SingleStreamAttention batch check
+        // (`cond_batch == B*n_t`) demanded matching n_t = T_noise.
+        let full_t_for_audio = t_block;
         let (audio_cond_pad, audio_out_noise) = self.audio_cross_attn.forward_with_cond_skip(
             &video_normed,
             &audio_normed,
