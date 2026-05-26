@@ -40,7 +40,9 @@ use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
-use caaaat_rs::weights_overlay::open_sharded_safetensors_with_lora;
+use caaaat_rs::weights_overlay::{
+    open_sharded_safetensors_int8, open_sharded_safetensors_with_lora,
+};
 use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
 use tracing::{info, warn};
@@ -67,6 +69,7 @@ struct Args {
     skip_loudness_norm: bool,
     lora_path: Option<PathBuf>,
     lora_multiplier: f32,
+    int8: bool,
 }
 
 impl Args {
@@ -92,6 +95,7 @@ impl Args {
         let mut skip_loudness_norm = false;
         let mut lora_path: Option<PathBuf> = None;
         let mut lora_multiplier: f32 = 1.0;
+        let mut int8 = false;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -156,6 +160,7 @@ impl Args {
                         .context("--lora-multiplier")?;
                 }
                 "--no-lora" => lora_path = Some(PathBuf::new()),
+                "--int8" => int8 = true,
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -190,6 +195,13 @@ impl Args {
             None => None,
         };
 
+        if int8 && lora_path.is_some() {
+            bail!(
+                "--int8 + LoRA is not supported yet. Run either path standalone, \
+                 or omit --use-distill / pass --no-lora when using --int8."
+            );
+        }
+
         Ok(Self {
             prompt,
             negative_prompt: neg,
@@ -211,6 +223,7 @@ impl Args {
             skip_loudness_norm,
             lora_path,
             lora_multiplier,
+            int8,
         })
     }
 
@@ -238,6 +251,8 @@ impl Args {
         println!("  --lora-path <FILE>       Explicit LoRA file path; overrides --use-distill default");
         println!("  --no-lora                Disable LoRA loading even under --use-distill");
         println!("  --lora-multiplier <F>    LoRA delta scale (default 1.0; matches Python)");
+        println!("  --int8                   Load INT8-quantized DiT (point --avatar-dir at base_model_int8);");
+        println!("                           dequantizes weights on load. Mutually exclusive with LoRA paths.");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -376,7 +391,14 @@ fn main() -> Result<()> {
 
     // ---- 4. Avatar DiT ----
     let t = Instant::now();
-    let dit_vb = if let Some(lora_path) = args.lora_path.as_ref() {
+    let dit_vb = if args.int8 {
+        let (vb, stats) = unsafe {
+            open_sharded_safetensors_int8(&args.avatar_dir, dtype, &device)
+                .context("avatar DiT shards (INT8 dequant)")?
+        };
+        info!("INT8 dequant overlay: materialized {} modules", stats.modules);
+        vb
+    } else if let Some(lora_path) = args.lora_path.as_ref() {
         let (vb, stats) = unsafe {
             open_sharded_safetensors_with_lora(
                 &args.avatar_dir,

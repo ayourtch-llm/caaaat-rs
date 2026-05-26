@@ -1,28 +1,33 @@
-//! LoRA-aware overlay backend for mmap'd safetensors.
+//! Overlay backend for mmap'd safetensors.
 //!
-//! Eagerly merges a LoRA delta into a small set of target weights while
-//! leaving every other weight mmap'd from the base checkpoint. This is
-//! the only way to apply the avatar-v1.5 DMD LoRA without losing the
-//! mmap on the ~30 GB base DiT.
+//! Eagerly materializes a small set of derived tensors (LoRA-merged or
+//! INT8-dequant) while leaving every other weight mmap'd from the base
+//! checkpoint. This is the only way to apply the avatar-v1.5 DMD LoRA
+//! without losing the mmap on the ~30 GB base DiT, and the only way to
+//! consume the `base_model_int8` shards on a candle 0.10 build that has
+//! no native I8 dtype.
 //!
 //! ## How it works
 //!
-//! 1. `MmapedSafetensors::multi` is opened over the base-model shards.
-//! 2. The LoRA file is parsed via [`crate::modules::lora::load_lora`].
-//! 3. For each LoRA target module, the base `<module>.weight` is
-//!    materialized via `MmapedSafetensors::load(name, &Device::Cpu)`,
-//!    the rank-`r` delta is computed in the base weight's dtype, and the
-//!    merged tensor is stored in an in-memory HashMap.
-//! 4. An [`OverlayBackend`] wraps the mmap and the HashMap. On `get`,
-//!    the HashMap is consulted first; non-LoRA tensors fall through to
+//! 1. `MmapedSafetensors::multi` is opened over the base shards.
+//! 2. Either a LoRA file is parsed (`load_lora`) and merged delta-by-delta,
+//!    or each `*.weight_int8`/`*.weight_scale` pair is dequantized to the
+//!    target dtype. In both cases the result lives in an in-memory HashMap
+//!    keyed by `<module>.weight`.
+//! 3. An [`OverlayBackend`] wraps the mmap and the HashMap. On `get`, the
+//!    HashMap is consulted first; non-overridden tensors fall through to
 //!    the mmap (still zero-copy).
 //!
 //! ## Memory cost
 //!
-//! For avatar-v1.5 DMD: 336 LoRA targets × O(16 MB) each ≈ 5 GB of
-//! extra resident memory beyond the mmap. Acceptable on a single
-//! 128 GB Grace machine; the alternative (pre-merging to disk) would
-//! double the on-disk footprint of the avatar checkpoint.
+//! - **LoRA (avatar-v1.5 DMD):** 336 targets × O(16 MB) ≈ 5 GB extra
+//!   resident.
+//! - **INT8 dequant:** 633 modules dequant'd to BF16, ~12.5 GB resident.
+//!   The base mmap (12.5 GB INT8) stays around too, so peak ~25 GB —
+//!   still fits on the GB10's 128 GB unified memory.
+//!
+//! Acceptable on a single Grace machine; pre-materializing to disk would
+//! double the on-disk footprint of the checkpoint.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -225,6 +230,145 @@ fn build_overrides(
     Ok((overrides, LoraOverlayStats { merged, skipped }))
 }
 
+/// Stats from an INT8 dequant overlay open.
+#[derive(Debug, Clone)]
+pub struct Int8DequantStats {
+    /// Number of `*.weight_int8` / `*.weight_scale` pairs successfully
+    /// dequantized into `*.weight` overrides.
+    pub modules: usize,
+}
+
+/// Open a sharded INT8-quantized safetensors checkpoint and return a
+/// `VarBuilder` whose `*.weight` reads serve dequantized tensors at the
+/// target `dtype`, while all other tensors (biases, non-quant weights
+/// like `final_layer.linear.weight`) remain mmap'd zero-copy.
+///
+/// Quantization scheme (from `base_model_int8/quantization_config.json`):
+/// per-channel symmetric INT8 weight-only quant. Each Linear's weight is
+/// stored as:
+///
+/// - `<module>.weight_int8`: rank-2 I8 tensor `(out, in)` with values in
+///   [-127, 127].
+/// - `<module>.weight_scale`: rank-1 F32 tensor `(out,)` holding the
+///   per-output-channel scale.
+///
+/// Dequant: `weight[i, j] = scale[i] * int8[i, j]`.
+///
+/// Because candle 0.10 has no native I8 dtype, this routine reads the
+/// raw bytes from the mmap'd shard, reinterprets each byte as a signed
+/// `i8`, casts to f32, broadcast-multiplies by the scale, and casts to
+/// `dtype` for storage in the overlay.
+///
+/// # Safety
+///
+/// Wraps `MmapedSafetensors::multi`; the mmap aliasing safety contract
+/// of [`crate::weights::open_sharded_safetensors`] applies.
+pub unsafe fn open_sharded_safetensors_int8<P>(
+    dir: P,
+    dtype: DType,
+    device: &Device,
+) -> Result<(VarBuilder<'static>, Int8DequantStats)>
+where
+    P: AsRef<Path>,
+{
+    let dir = dir.as_ref();
+    let shards = list_safetensor_shards(dir)?;
+    tracing::info!(
+        "opening {} INT8 safetensor shards from {}",
+        shards.len(),
+        dir.display()
+    );
+    let base = unsafe { MmapedSafetensors::multi(&shards)? };
+
+    let overrides = build_int8_overrides(&base, dtype, device)?;
+    let stats = Int8DequantStats {
+        modules: overrides.len(),
+    };
+    tracing::info!("INT8 dequant: materialized {} modules", stats.modules);
+
+    let backend = OverlayBackend::new(overrides, base);
+    let vb = VarBuilder::from_backend(Box::new(backend), dtype, device.clone());
+    Ok((vb, stats))
+}
+
+fn build_int8_overrides(
+    base: &MmapedSafetensors,
+    dtype: DType,
+    device: &Device,
+) -> Result<HashMap<String, Tensor>> {
+    // Collect (module_path, weight_int8_name) pairs deterministically.
+    let mut quant_names: Vec<String> = base
+        .tensors()
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| n.ends_with(".weight_int8"))
+        .collect();
+    quant_names.sort();
+
+    let mut overrides = HashMap::with_capacity(quant_names.len());
+    for q_name in &quant_names {
+        let weight_key = q_name
+            .strip_suffix("_int8")
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "internal: {q_name} missing _int8 suffix after filter"
+                ))
+            })?
+            .to_string();
+        let scale_key = format!("{weight_key}_scale");
+
+        let q_view = base.get(q_name)?;
+        if q_view.dtype() != safetensors::Dtype::I8 {
+            return Err(candle_core::Error::Msg(format!(
+                "{q_name}: expected I8 dtype, got {:?}",
+                q_view.dtype()
+            )));
+        }
+        let shape = q_view.shape();
+        if shape.len() != 2 {
+            return Err(candle_core::Error::Msg(format!(
+                "{q_name}: expected rank-2 weight, got shape {shape:?}"
+            )));
+        }
+        let (out_features, in_features) = (shape[0], shape[1]);
+        let bytes = q_view.data();
+        let expected = out_features * in_features;
+        if bytes.len() != expected {
+            return Err(candle_core::Error::Msg(format!(
+                "{q_name}: byte length {} != out*in = {}*{} = {}",
+                bytes.len(),
+                out_features,
+                in_features,
+                expected
+            )));
+        }
+
+        // Reinterpret raw bytes as signed i8, cast to f32. `b as i8` on a u8
+        // produces the right two's-complement value; the explicit cast through
+        // i8 is what gives us the sign.
+        let mut f32_buf: Vec<f32> = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            f32_buf.push((b as i8) as f32);
+        }
+        let q_tensor =
+            Tensor::from_vec(f32_buf, (out_features, in_features), device)?;
+
+        // Per-channel scale: F32 (out,). Broadcast over the in_features axis.
+        let scale = base.load(&scale_key, device)?.to_dtype(DType::F32)?;
+        if scale.dims() != [out_features] {
+            return Err(candle_core::Error::Msg(format!(
+                "{scale_key}: shape {:?} != ({},)",
+                scale.dims(),
+                out_features
+            )));
+        }
+        let scale = scale.unsqueeze(1)?;
+        let dequant = q_tensor.broadcast_mul(&scale)?.to_dtype(dtype)?;
+        overrides.insert(weight_key, dequant);
+    }
+    Ok(overrides)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +478,142 @@ mod tests {
         assert_eq!(stats.merged, 0);
         assert_eq!(stats.skipped, vec!["blocks.999.attn.proj".to_string()]);
         assert!(overrides.is_empty());
+    }
+
+    /// Build a tiny safetensors with one quantized linear plus a non-quant
+    /// bias and a non-quant fall-through weight. Returns the expected
+    /// dequantized values for the quant module.
+    fn write_int8_tiny(path: &std::path::Path) -> Vec<f32> {
+        // Quantized: linear.weight_int8 shape (3, 4) with hand-picked
+        // signed values, linear.weight_scale shape (3,), linear.bias (3,).
+        // Also: other.weight (2, 2) F32 ones, unrelated.
+        let int8_vals: Vec<i8> = vec![
+            1, -2, 3, -4, // row 0
+            5, -6, 7, -8, // row 1
+            -1, 2, -3, 4, // row 2
+        ];
+        let scales: Vec<f32> = vec![0.5, 0.25, 1.0];
+        let expected: Vec<f32> = int8_vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v as f32) * scales[i / 4])
+            .collect();
+
+        // i8 bytes are bit-identical to u8 bytes under two's complement.
+        let int8_bytes: Vec<u8> = int8_vals.iter().map(|&v| v as u8).collect();
+        let scale_bytes: Vec<u8> = scales.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let bias_vals: Vec<f32> = vec![0.1, 0.2, 0.3];
+        let bias_bytes: Vec<u8> =
+            bias_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+        let other_vals: Vec<f32> = vec![1.0; 4];
+        let other_bytes: Vec<u8> =
+            other_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+        let mut tensors: BTreeMap<&str, TensorView> = BTreeMap::new();
+        tensors.insert(
+            "linear.weight_int8",
+            TensorView::new(safetensors::Dtype::I8, vec![3, 4], &int8_bytes).unwrap(),
+        );
+        tensors.insert(
+            "linear.weight_scale",
+            TensorView::new(safetensors::Dtype::F32, vec![3], &scale_bytes).unwrap(),
+        );
+        tensors.insert(
+            "linear.bias",
+            TensorView::new(safetensors::Dtype::F32, vec![3], &bias_bytes).unwrap(),
+        );
+        tensors.insert(
+            "other.weight",
+            TensorView::new(safetensors::Dtype::F32, vec![2, 2], &other_bytes).unwrap(),
+        );
+        safetensors::serialize_to_file(&tensors, None, path).unwrap();
+        expected
+    }
+
+    #[test]
+    fn int8_overlay_dequants_and_passes_through_non_quant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let expected = write_int8_tiny(&path);
+
+        let dev = Device::Cpu;
+        let base = unsafe { MmapedSafetensors::new(&path).unwrap() };
+
+        let overrides = build_int8_overrides(&base, DType::F32, &dev).unwrap();
+        assert_eq!(overrides.len(), 1);
+        let dequant = overrides.get("linear.weight").expect("linear.weight override");
+        let dequant_vals: Vec<f32> = dequant.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(dequant_vals.len(), expected.len());
+        for (g, e) in dequant_vals.iter().zip(expected.iter()) {
+            assert!((g - e).abs() < 1e-6, "got {g} expected {e}");
+        }
+
+        // OverlayBackend resolves linear.weight via the override and
+        // linear.bias / other.weight via the mmap fall-through.
+        let backend = OverlayBackend::new(overrides, base);
+
+        let w = backend
+            .get(
+                Shape::from((3, 4)),
+                "linear.weight",
+                Init::Const(0.0),
+                DType::F32,
+                &dev,
+            )
+            .unwrap();
+        let w_vals: Vec<f32> = w.flatten_all().unwrap().to_vec1().unwrap();
+        for (g, e) in w_vals.iter().zip(expected.iter()) {
+            assert!((g - e).abs() < 1e-6);
+        }
+
+        let b = backend
+            .get(
+                Shape::from((3,)),
+                "linear.bias",
+                Init::Const(0.0),
+                DType::F32,
+                &dev,
+            )
+            .unwrap();
+        let b_vals: Vec<f32> = b.flatten_all().unwrap().to_vec1().unwrap();
+        for (g, e) in b_vals.iter().zip([0.1, 0.2, 0.3].iter()) {
+            assert!((g - e).abs() < 1e-6);
+        }
+
+        let o = backend
+            .get(
+                Shape::from((2, 2)),
+                "other.weight",
+                Init::Const(0.0),
+                DType::F32,
+                &dev,
+            )
+            .unwrap();
+        let o_vals: Vec<f32> = o.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(o_vals.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn int8_overlay_supports_bf16_target_dtype() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let expected = write_int8_tiny(&path);
+
+        let dev = Device::Cpu;
+        let base = unsafe { MmapedSafetensors::new(&path).unwrap() };
+        let overrides = build_int8_overrides(&base, DType::BF16, &dev).unwrap();
+        let dequant = overrides.get("linear.weight").unwrap();
+        assert_eq!(dequant.dtype(), DType::BF16);
+        // Round-trip through f32 and check approx equality. BF16 has ~7 bit
+        // mantissa precision, so our small values should land within 1/128.
+        let dequant_f32 = dequant.to_dtype(DType::F32).unwrap();
+        let vals: Vec<f32> = dequant_f32.flatten_all().unwrap().to_vec1().unwrap();
+        for (g, e) in vals.iter().zip(expected.iter()) {
+            assert!(
+                (g - e).abs() < 0.05,
+                "bf16 dequant mismatch: got {g}, expected {e}"
+            );
+        }
     }
 }

@@ -41,7 +41,7 @@ use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
-use caaaat_rs::weights_overlay::lora_coverage_check;
+use caaaat_rs::weights_overlay::{lora_coverage_check, open_sharded_safetensors_int8};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 
@@ -81,6 +81,11 @@ fn avatar_dit_dir() -> Option<PathBuf> {
 
 fn dmd_lora_path() -> Option<PathBuf> {
     let p = project_root().join("tmp/LongCat-Video-Avatar-1.5/lora/dmd_lora.safetensors");
+    if p.exists() { Some(p) } else { None }
+}
+
+fn avatar_int8_dir() -> Option<PathBuf> {
+    let p = project_root().join("tmp/LongCat-Video-Avatar-1.5/base_model_int8");
     if p.exists() { Some(p) } else { None }
 }
 
@@ -253,6 +258,50 @@ fn smoke_dmd_lora_coverage() {
         "{} LoRA modules did not match the base; first 5: {:?}",
         stats.skipped.len(),
         stats.skipped.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+/// Coverage check for the INT8 avatar checkpoint: opens
+/// `base_model_int8/`, dequantizes all 633 `*.weight_int8` modules
+/// into BF16 overrides, and structurally instantiates the avatar DiT
+/// to confirm every state-dict key the Rust port expects is present
+/// (either as a dequant override or as an mmap'd non-quant tensor).
+///
+/// Slow on first run (must page in ~12.5 GB of mmap'd I8 plus compute
+/// 633 dequants). Marked `#[ignore]` so the default `cargo test` sweep
+/// skips it; run explicitly with
+/// `cargo test --release --test avatar_real_weights_smoke smoke_int8_avatar_coverage -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn smoke_int8_avatar_coverage() {
+    let Some(dir) = avatar_int8_dir() else {
+        eprintln!("skipping smoke_int8_avatar_coverage: base_model_int8 dir not present");
+        return;
+    };
+    let device = Device::Cpu;
+    let t = std::time::Instant::now();
+    let (vb, stats) =
+        unsafe { open_sharded_safetensors_int8(&dir, DType::BF16, &device) }
+            .expect("open_sharded_safetensors_int8");
+    eprintln!(
+        "smoke_int8_avatar_coverage: dequant {} modules in {:.1}s",
+        stats.modules,
+        t.elapsed().as_secs_f64()
+    );
+    assert!(
+        stats.modules >= 600,
+        "expected ~633 INT8 modules in avatar-1.5 base_model_int8, got {}",
+        stats.modules
+    );
+    let t = std::time::Instant::now();
+    let _dit = LongCatVideoAvatarTransformer3D::new(
+        LongCatAvatarDitConfig::defaults_avatar_1_5(),
+        vb,
+    )
+    .expect("Avatar DiT::new (INT8 overlay)");
+    eprintln!(
+        "smoke_int8_avatar_coverage: DiT::new from INT8 overlay in {:.1}s",
+        t.elapsed().as_secs_f64()
     );
 }
 
