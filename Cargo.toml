@@ -56,3 +56,5 @@ approx = "0.5"
 # Pulled by `tokenizers`; surfaced explicitly so test code can construct
 # the WordLevel vocab map without touching tokenizers' private types.
 ahash = "0.8"
+# Temp directories for overlay-backend tests.
+tempfile = "3"

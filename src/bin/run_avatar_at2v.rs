@@ -40,9 +40,10 @@ use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
+use caaaat_rs::weights_overlay::open_sharded_safetensors_with_lora;
 use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -64,6 +65,8 @@ struct Args {
     use_distill: bool,
     max_sequence_length: usize,
     skip_loudness_norm: bool,
+    lora_path: Option<PathBuf>,
+    lora_multiplier: f32,
 }
 
 impl Args {
@@ -87,6 +90,8 @@ impl Args {
         let mut use_distill = false;
         let mut max_sequence_length: usize = 512;
         let mut skip_loudness_norm = false;
+        let mut lora_path: Option<PathBuf> = None;
+        let mut lora_multiplier: f32 = 1.0;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -136,6 +141,21 @@ impl Args {
                         iter.next().unwrap_or_default().parse().context("--max-sequence-length")?
                 }
                 "--skip-loudness-norm" => skip_loudness_norm = true,
+                "--lora-path" => {
+                    lora_path = Some(
+                        iter.next()
+                            .map(PathBuf::from)
+                            .ok_or_else(|| anyhow!("--lora-path requires value"))?,
+                    );
+                }
+                "--lora-multiplier" => {
+                    lora_multiplier = iter
+                        .next()
+                        .unwrap_or_default()
+                        .parse()
+                        .context("--lora-multiplier")?;
+                }
+                "--no-lora" => lora_path = Some(PathBuf::new()),
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -146,6 +166,29 @@ impl Args {
 
         let prompt = prompt.ok_or_else(|| anyhow!("--prompt is required"))?;
         let wav = wav.ok_or_else(|| anyhow!("--wav is required"))?;
+
+        // `--use-distill` implies the DMD LoRA: if no explicit --lora-path
+        // was given, default to the bundled `lora/dmd_lora.safetensors`.
+        // `--no-lora` (encoded as empty path) wins to allow ablation.
+        let lora_path = match lora_path {
+            Some(p) if p.as_os_str().is_empty() => None,
+            Some(p) => Some(p),
+            None if use_distill => {
+                // Default location: a sibling of `avatar_dir` named `lora/`.
+                let default = avatar_dir
+                    .parent()
+                    .map(|d| d.join("lora").join("dmd_lora.safetensors"))
+                    .unwrap_or_else(|| {
+                        PathBuf::from("tmp/LongCat-Video-Avatar-1.5/lora/dmd_lora.safetensors")
+                    });
+                if default.exists() {
+                    Some(default)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
 
         Ok(Self {
             prompt,
@@ -166,6 +209,8 @@ impl Args {
             use_distill,
             max_sequence_length,
             skip_loudness_norm,
+            lora_path,
+            lora_multiplier,
         })
     }
 
@@ -188,8 +233,11 @@ impl Args {
         println!("  --device <cpu|cuda>      Compute device (default: cpu)");
         println!("  --no-enhance-hf          Disable enhance_hf schedule augmentation");
         println!("  --use-distill            Use avatar-v1.5 distillation schedule (8-step DMD2);");
-        println!("                           also disables enhance_hf and sets text/audio cfg=1.0");
-        println!("                           (note: DMD LoRA weights not yet loaded — see tmp/.../lora/)");
+        println!("                           also disables enhance_hf and sets text/audio cfg=1.0;");
+        println!("                           auto-loads the DMD LoRA from <avatar_dir>/../lora/dmd_lora.safetensors");
+        println!("  --lora-path <FILE>       Explicit LoRA file path; overrides --use-distill default");
+        println!("  --no-lora                Disable LoRA loading even under --use-distill");
+        println!("  --lora-multiplier <F>    LoRA delta scale (default 1.0; matches Python)");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -328,8 +376,35 @@ fn main() -> Result<()> {
 
     // ---- 4. Avatar DiT ----
     let t = Instant::now();
-    let dit_vb = unsafe {
-        open_sharded_safetensors(&args.avatar_dir, &device).context("avatar DiT shards")?
+    let dit_vb = if let Some(lora_path) = args.lora_path.as_ref() {
+        let (vb, stats) = unsafe {
+            open_sharded_safetensors_with_lora(
+                &args.avatar_dir,
+                lora_path,
+                args.lora_multiplier,
+                dtype,
+                DType::F32,
+                &device,
+            )
+            .context("avatar DiT shards + LoRA")?
+        };
+        info!(
+            "LoRA overlay: merged {} modules (skipped {})",
+            stats.merged,
+            stats.skipped.len()
+        );
+        if !stats.skipped.is_empty() {
+            warn!(
+                "LoRA had {} unmatched modules; first 3: {:?}",
+                stats.skipped.len(),
+                stats.skipped.iter().take(3).collect::<Vec<_>>()
+            );
+        }
+        vb
+    } else {
+        unsafe {
+            open_sharded_safetensors(&args.avatar_dir, &device).context("avatar DiT shards")?
+        }
     };
     let dit = LongCatVideoAvatarTransformer3D::new(
         LongCatAvatarDitConfig::defaults_avatar_1_5(),

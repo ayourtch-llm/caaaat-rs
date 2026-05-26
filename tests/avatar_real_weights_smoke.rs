@@ -41,6 +41,7 @@ use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
+use caaaat_rs::weights_overlay::lora_coverage_check;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 
@@ -75,6 +76,11 @@ fn vae_path() -> Option<PathBuf> {
 
 fn avatar_dit_dir() -> Option<PathBuf> {
     let p = project_root().join("tmp/LongCat-Video-Avatar-1.5/base_model");
+    if p.exists() { Some(p) } else { None }
+}
+
+fn dmd_lora_path() -> Option<PathBuf> {
+    let p = project_root().join("tmp/LongCat-Video-Avatar-1.5/lora/dmd_lora.safetensors");
     if p.exists() { Some(p) } else { None }
 }
 
@@ -215,6 +221,38 @@ fn smoke_load_all_real_weights() {
     eprintln!(
         "smoke_load_all_real_weights: all 4 checkpoints load, encode_prompt + VAE.encode + \
          prepare_audio_hidden_states all produce correct shapes."
+    );
+}
+
+/// Coverage check for the DMD LoRA against the shipped avatar base model.
+/// Confirms every LoRA module in `dmd_lora.safetensors` finds a matching
+/// `<module>.weight` in the avatar checkpoint. Cheap (just mmap metadata),
+/// no tensor materialization.
+#[test]
+fn smoke_dmd_lora_coverage() {
+    let Some(dit_dir) = avatar_dit_dir() else {
+        eprintln!("skipping: avatar base_model dir not present");
+        return;
+    };
+    let Some(lora_path) = dmd_lora_path() else {
+        eprintln!("skipping: DMD LoRA not present");
+        return;
+    };
+    let stats = lora_coverage_check(&dit_dir, &lora_path).expect("lora_coverage_check");
+    eprintln!(
+        "smoke_dmd_lora_coverage: merged={} skipped={}",
+        stats.merged,
+        stats.skipped.len()
+    );
+    assert!(stats.merged > 0, "no LoRA modules matched the base — wrong avatar dir?");
+    // Empirically the shipped DMD LoRA covers all 336 of its module
+    // paths against the avatar-1.5 base, so any miss is a real bug
+    // (renamed module, mismatched checkpoint version, etc.).
+    assert!(
+        stats.skipped.is_empty(),
+        "{} LoRA modules did not match the base; first 5: {:?}",
+        stats.skipped.len(),
+        stats.skipped.iter().take(5).collect::<Vec<_>>()
     );
 }
 
