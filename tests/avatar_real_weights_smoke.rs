@@ -127,8 +127,12 @@ fn smoke_load_all_real_weights() {
         .expect("open UMT5 shards")
     };
     let umt5_cfg = Umt5EncoderConfig::umt5_xxl();
-    let umt5 = Umt5EncoderStack::new(&umt5_cfg, umt5_vb.pp("encoder"))
-        .expect("Umt5EncoderStack::new against real weights");
+    let umt5 = Umt5EncoderStack::new_with_embed(
+        &umt5_cfg,
+        umt5_vb.pp("encoder"),
+        umt5_vb.pp("shared"),
+    )
+    .expect("Umt5EncoderStack::new_with_embed against real weights");
 
     // 3. VAE — single-shard safetensors.
     let vae_vb = unsafe {

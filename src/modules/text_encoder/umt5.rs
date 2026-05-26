@@ -66,8 +66,27 @@ pub struct Umt5EncoderStack {
 }
 
 impl Umt5EncoderStack {
+    /// Default constructor: looks for the embedding at `vb.pp("embed_tokens")`.
+    /// Matches the fixture layout where the encoder weights are nested
+    /// directly under `weight.` (so `weight.embed_tokens.weight`,
+    /// `weight.block.X.*`, `weight.final_layer_norm.weight`).
     pub fn new(cfg: &Umt5EncoderConfig, vb: VarBuilder) -> Result<Self> {
-        let embed_tokens = embedding(cfg.vocab_size, cfg.d_model, vb.pp("embed_tokens"))?;
+        Self::new_with_embed(cfg, vb.clone(), vb.pp("embed_tokens"))
+    }
+
+    /// Constructor that takes the embedding's VarBuilder separately.
+    /// Use this when loading the real HuggingFace
+    /// `meituan-longcat/LongCat-Video/text_encoder/` checkpoint — that
+    /// checkpoint stores the shared word embedding at `shared.weight`
+    /// (peer of `encoder.*`), not at `encoder.embed_tokens.weight`. So
+    /// the caller passes `vb=root.pp("encoder")` for the blocks and
+    /// `embed_vb=root.pp("shared")` for the embedding.
+    pub fn new_with_embed(
+        cfg: &Umt5EncoderConfig,
+        vb: VarBuilder,
+        embed_vb: VarBuilder,
+    ) -> Result<Self> {
+        let embed_tokens = embedding(cfg.vocab_size, cfg.d_model, embed_vb)?;
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             blocks.push(Umt5EncoderBlock::new(
