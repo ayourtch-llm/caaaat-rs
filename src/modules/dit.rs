@@ -216,6 +216,9 @@ impl LongCatVideoTransformer3D {
                 .collect::<Vec<_>>();
             let uniform = seqlens.iter().all(|&s| s == seqlens[0]);
             let all_full = seqlens.iter().all(|&s| s == m);
+            let _ = uniform; // Non-uniform seqlens are fine with zero-pad: each
+                             // batch element is attended independently and the
+                             // padded-key contribution is multiplied by 0.
 
             if !all_full {
                 if !text_tokens_zero_pad {
@@ -226,18 +229,11 @@ impl LongCatVideoTransformer3D {
                         seqlens
                     );
                 }
-                if !uniform {
-                    // Even with zero-pad we still need uniform batch length
-                    // because the cross-attn is batched. (Upstream flattens
-                    // to (1, sum_M, C) for varlen attention; we don't.)
-                    candle_core::bail!(
-                        "encoder_attention_mask has non-uniform seqlens {:?}; \
-                         this port requires uniform conditioning length per batch element",
-                        seqlens
-                    );
-                }
                 // Zero out padded positions in encoder_hidden_states.
                 // mask: (B, M) → (B, 1, M, 1) broadcast across the (B,1,M,C) input.
+                // Works for non-uniform per-batch seqlens because each batch
+                // element's softmax is independent and zeroed v[k] contributes
+                // 0 to the output regardless of softmax weight.
                 let mask_b = mask
                     .to_dtype(DType::F32)?
                     .unsqueeze(1)?

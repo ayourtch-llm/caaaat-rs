@@ -42,6 +42,10 @@ html-escape = "0.2"
 # we don't use.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# WAV reader for the demo CLI binary. `hound` is the standard pure-Rust
+# WAV decoder — no FFmpeg or libsndfile required.
+hound = "3.5"
+
 # Optional — only pulled in when the `serve` feature is enabled.
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", optional = true }

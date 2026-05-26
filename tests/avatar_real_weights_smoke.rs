@@ -240,8 +240,12 @@ fn smoke_avatar_at2v_1_step_real_weights() {
         .expect("open UMT5 shards")
     };
     let umt5_cfg = Umt5EncoderConfig::umt5_xxl();
-    let umt5 = Umt5EncoderStack::new(&umt5_cfg, umt5_vb.pp("encoder"))
-        .expect("Umt5EncoderStack::new");
+    let umt5 = Umt5EncoderStack::new_with_embed(
+        &umt5_cfg,
+        umt5_vb.pp("encoder"),
+        umt5_vb.pp("shared"),
+    )
+    .expect("Umt5EncoderStack::new_with_embed");
     let vae_vb = unsafe {
         VarBuilder::from_mmaped_safetensors(
             &[vae_path().unwrap()],

@@ -1,0 +1,446 @@
+//! caaaat-rs avatar at2v demo CLI.
+//!
+//! End-to-end audio-text-to-video binary. Wires up tokenizer, UMT5,
+//! Whisper-Large v3, avatar DiT, and VAE; runs `generate_at2v_with_embeds`;
+//! writes the decoded video as PNG frames.
+//!
+//! Default checkpoint layout (override with --weights-dir / --avatar-dir /
+//! --whisper-path):
+//!   tmp/LongCat-Video-weights/{vae,text_encoder,tokenizer,scheduler}/
+//!   tmp/LongCat-Video-Avatar-1.5/base_model/        (6 sharded safetensors)
+//!   tmp/LongCat-Video-Avatar-1.5/whisper-large-v3/model.safetensors
+//!
+//! Usage:
+//!   cargo run --release --bin run_avatar_at2v -- \
+//!     --prompt "a person speaking" \
+//!     --wav path/to/audio.wav \
+//!     --output-dir frames/
+//!
+//! With CUDA:
+//!   cargo run --release --features cuda --bin run_avatar_at2v -- \
+//!     --prompt "..." --wav ... --output-dir ... --device cuda
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use caaaat_rs::frame_writer::write_batched_frames_to_png;
+use caaaat_rs::modules::avatar::dit::{
+    LongCatAvatarDitConfig, LongCatVideoAvatarTransformer3D,
+};
+use caaaat_rs::modules::scheduler::FlowMatchEulerDiscreteScheduler;
+use caaaat_rs::modules::text_encoder::umt5::{Umt5EncoderConfig, Umt5EncoderStack};
+use caaaat_rs::modules::vae::encoder_decoder::{AutoencoderKLWan, AutoencoderKLWanConfig};
+use caaaat_rs::modules::whisper::{
+    WhisperEncoder, WhisperEncoderConfig, WhisperFeatureExtractor, layer_bucket_and_interpolate,
+    window_audio_emb,
+};
+use caaaat_rs::audio_preprocess::loudness_norm;
+use caaaat_rs::pipeline::audio_to_video::generate_at2v_with_embeds;
+use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt};
+use caaaat_rs::text_processing::Umt5Tokenizer;
+use caaaat_rs::weights::open_sharded_safetensors;
+use candle_core::{DType, Device};
+use candle_nn::VarBuilder;
+use tracing::info;
+
+#[derive(Debug, Clone)]
+struct Args {
+    prompt: String,
+    negative_prompt: String,
+    wav: PathBuf,
+    output_dir: PathBuf,
+    weights_dir: PathBuf,
+    avatar_dir: PathBuf,
+    whisper_path: PathBuf,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    steps: usize,
+    text_cfg: f64,
+    audio_cfg: f64,
+    device: String,
+    enhance_hf: bool,
+    max_sequence_length: usize,
+    skip_loudness_norm: bool,
+}
+
+impl Args {
+    fn parse() -> Result<Self> {
+        let mut prompt: Option<String> = None;
+        let mut neg = "bad quality, blurry, low resolution, watermark, distorted".to_string();
+        let mut wav: Option<PathBuf> = None;
+        let mut output_dir = PathBuf::from("frames");
+        let mut weights_dir = PathBuf::from("tmp/LongCat-Video-weights");
+        let mut avatar_dir = PathBuf::from("tmp/LongCat-Video-Avatar-1.5/base_model");
+        let mut whisper_path =
+            PathBuf::from("tmp/LongCat-Video-Avatar-1.5/whisper-large-v3/model.safetensors");
+        let mut height: usize = 480;
+        let mut width: usize = 832;
+        let mut num_frames: usize = 33;
+        let mut steps: usize = 8;
+        let mut text_cfg: f64 = 4.0;
+        let mut audio_cfg: f64 = 4.0;
+        let mut device = "cpu".to_string();
+        let mut enhance_hf = true;
+        let mut max_sequence_length: usize = 512;
+        let mut skip_loudness_norm = false;
+
+        let mut iter = std::env::args().skip(1);
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--prompt" => prompt = iter.next(),
+                "--neg-prompt" | "--negative-prompt" => {
+                    neg = iter.next().ok_or_else(|| anyhow!("--neg-prompt requires value"))?
+                }
+                "--wav" => wav = iter.next().map(PathBuf::from),
+                "--output-dir" | "-o" => {
+                    output_dir =
+                        iter.next().map(PathBuf::from).ok_or_else(|| anyhow!("--output-dir requires value"))?
+                }
+                "--weights-dir" => {
+                    weights_dir =
+                        iter.next().map(PathBuf::from).ok_or_else(|| anyhow!("--weights-dir requires value"))?
+                }
+                "--avatar-dir" => {
+                    avatar_dir =
+                        iter.next().map(PathBuf::from).ok_or_else(|| anyhow!("--avatar-dir requires value"))?
+                }
+                "--whisper-path" => {
+                    whisper_path =
+                        iter.next().map(PathBuf::from).ok_or_else(|| anyhow!("--whisper-path requires value"))?
+                }
+                "--height" => height = iter.next().unwrap_or_default().parse().context("--height")?,
+                "--width" => width = iter.next().unwrap_or_default().parse().context("--width")?,
+                "--num-frames" => {
+                    num_frames = iter.next().unwrap_or_default().parse().context("--num-frames")?
+                }
+                "--steps" => steps = iter.next().unwrap_or_default().parse().context("--steps")?,
+                "--text-cfg" => text_cfg = iter.next().unwrap_or_default().parse().context("--text-cfg")?,
+                "--audio-cfg" => audio_cfg = iter.next().unwrap_or_default().parse().context("--audio-cfg")?,
+                "--device" => {
+                    device = iter.next().ok_or_else(|| anyhow!("--device requires value"))?
+                }
+                "--no-enhance-hf" => enhance_hf = false,
+                "--max-sequence-length" => {
+                    max_sequence_length =
+                        iter.next().unwrap_or_default().parse().context("--max-sequence-length")?
+                }
+                "--skip-loudness-norm" => skip_loudness_norm = true,
+                "--help" | "-h" => {
+                    Self::print_help();
+                    std::process::exit(0);
+                }
+                _ => bail!("unknown argument: {arg}"),
+            }
+        }
+
+        let prompt = prompt.ok_or_else(|| anyhow!("--prompt is required"))?;
+        let wav = wav.ok_or_else(|| anyhow!("--wav is required"))?;
+
+        Ok(Self {
+            prompt,
+            negative_prompt: neg,
+            wav,
+            output_dir,
+            weights_dir,
+            avatar_dir,
+            whisper_path,
+            height,
+            width,
+            num_frames,
+            steps,
+            text_cfg,
+            audio_cfg,
+            device,
+            enhance_hf,
+            max_sequence_length,
+            skip_loudness_norm,
+        })
+    }
+
+    fn print_help() {
+        println!("caaaat-rs avatar at2v demo CLI");
+        println!();
+        println!("Required:");
+        println!("  --prompt <STR>           Text prompt for video generation");
+        println!("  --wav <PATH>             Audio file (16 kHz mono WAV)");
+        println!();
+        println!("Optional:");
+        println!("  --negative-prompt <STR>  Negative prompt (default: 'bad quality, blurry, ...')");
+        println!("  --output-dir <DIR>       Output dir for PNG frames (default: 'frames')");
+        println!("  --height <N>             Output height (default: 480)");
+        println!("  --width <N>              Output width (default: 832)");
+        println!("  --num-frames <N>         Number of frames (default: 33; satisfies (N-1)%4==0+1)");
+        println!("  --steps <N>              Inference steps (default: 8; avatar-1.5 distill default)");
+        println!("  --text-cfg <F>           Text guidance scale (default: 4.0)");
+        println!("  --audio-cfg <F>          Audio guidance scale (default: 4.0)");
+        println!("  --device <cpu|cuda>      Compute device (default: cpu)");
+        println!("  --no-enhance-hf          Disable enhance_hf schedule augmentation");
+        println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
+        println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
+        println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
+        println!("  --avatar-dir <DIR>       Avatar DiT base_model dir");
+        println!("  --whisper-path <FILE>    Whisper-Large model.safetensors");
+        println!();
+        println!("Example:");
+        println!("  cargo run --release --bin run_avatar_at2v -- \\");
+        println!("    --prompt 'A cat in a tuxedo telling a joke at a podium' \\");
+        println!("    --wav speech.wav --output-dir cat_video/ \\");
+        println!("    --num-frames 33 --steps 8");
+    }
+}
+
+fn pick_device(name: &str) -> Result<Device> {
+    match name {
+        "cpu" => Ok(Device::Cpu),
+        #[cfg(feature = "cuda")]
+        "cuda" => Device::new_cuda(0).context("Device::new_cuda(0)"),
+        #[cfg(not(feature = "cuda"))]
+        "cuda" => bail!("--device cuda requires building with `--features cuda`"),
+        other => bail!("unknown device {other:?}; valid: cpu, cuda"),
+    }
+}
+
+/// Read a WAV file and return mono f32 samples at the file's sample rate.
+fn read_wav_mono(path: &PathBuf) -> Result<(Vec<f32>, u32)> {
+    let reader = hound::WavReader::open(path).with_context(|| format!("open WAV {}", path.display()))?;
+    let spec = reader.spec();
+    let n_channels = spec.channels as usize;
+    let sr = spec.sample_rate;
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .into_samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("read float WAV samples")?,
+        hound::SampleFormat::Int => {
+            let bits = spec.bits_per_sample;
+            let denom = (1i64 << (bits - 1)) as f32;
+            reader
+                .into_samples::<i32>()
+                .map(|r| r.map(|s| s as f32 / denom))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("read int WAV samples")?
+        }
+    };
+
+    let mono: Vec<f32> = if n_channels == 1 {
+        samples
+    } else {
+        // Average across channels: samples are interleaved.
+        let n_frames = samples.len() / n_channels;
+        (0..n_frames)
+            .map(|i| {
+                let mut acc = 0.0f32;
+                for c in 0..n_channels {
+                    acc += samples[i * n_channels + c];
+                }
+                acc / n_channels as f32
+            })
+            .collect()
+    };
+    Ok((mono, sr))
+}
+
+/// Naive linear resampler. Good enough for speech at the precision the
+/// downstream Whisper extractor needs. For higher fidelity swap in
+/// `rubato` or similar.
+fn resample_linear(samples: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
+    if from_sr == to_sr {
+        return samples.to_vec();
+    }
+    let ratio = from_sr as f64 / to_sr as f64;
+    let out_len = (samples.len() as f64 / ratio) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_idx_f = i as f64 * ratio;
+        let lo = src_idx_f.floor() as usize;
+        let hi = (lo + 1).min(samples.len() - 1);
+        let frac = (src_idx_f - lo as f64) as f32;
+        let s = samples[lo] * (1.0 - frac) + samples[hi] * frac;
+        out.push(s);
+    }
+    out
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse()?;
+    info!(?args, "caaaat-rs avatar at2v demo starting");
+
+    let device = pick_device(&args.device)?;
+    let dtype = DType::F32;
+
+    std::fs::create_dir_all(&args.output_dir)
+        .with_context(|| format!("mkdir {}", args.output_dir.display()))?;
+
+    // ---- 1. Tokenizer ----
+    let t = Instant::now();
+    let mut tokenizer = Umt5Tokenizer::from_file(args.weights_dir.join("tokenizer/tokenizer.json"))
+        .context("Umt5Tokenizer::from_file")?;
+    info!("tokenizer loaded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 2. UMT5 text encoder ----
+    let t = Instant::now();
+    let umt5_paths: Vec<PathBuf> = (1..=5)
+        .map(|i| args.weights_dir.join(format!("text_encoder/model-0000{i}-of-00005.safetensors")))
+        .collect();
+    let umt5_vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&umt5_paths, dtype, &device).context("UMT5 mmap")?
+    };
+    let umt5_cfg = Umt5EncoderConfig::umt5_xxl();
+    let umt5 = Umt5EncoderStack::new_with_embed(
+        &umt5_cfg,
+        umt5_vb.pp("encoder"),
+        umt5_vb.pp("shared"),
+    )
+    .context("Umt5EncoderStack::new_with_embed")?;
+    info!("UMT5 loaded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 3. VAE ----
+    let t = Instant::now();
+    let vae_path = args.weights_dir.join("vae/diffusion_pytorch_model.safetensors");
+    let vae_vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&[vae_path], dtype, &device).context("VAE mmap")?
+    };
+    let vae = AutoencoderKLWan::new(AutoencoderKLWanConfig::longcat(), vae_vb)
+        .context("AutoencoderKLWan::new")?;
+    info!("VAE loaded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 4. Avatar DiT ----
+    let t = Instant::now();
+    let dit_vb = unsafe {
+        open_sharded_safetensors(&args.avatar_dir, &device).context("avatar DiT shards")?
+    };
+    let dit = LongCatVideoAvatarTransformer3D::new(
+        LongCatAvatarDitConfig::defaults_avatar_1_5(),
+        dit_vb,
+    )
+    .context("Avatar DiT::new")?;
+    info!("avatar DiT loaded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 5. Whisper encoder ----
+    let t = Instant::now();
+    let whisper_vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&[&args.whisper_path], dtype, &device)
+            .context("Whisper mmap")?
+    };
+    let whisper_cfg = WhisperEncoderConfig::large_v3();
+    let whisper = WhisperEncoder::new(whisper_cfg, whisper_vb.pp("model").pp("encoder"))
+        .context("WhisperEncoder::new")?;
+    info!("Whisper loaded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 6. Read WAV → mel → encoder → audio_emb ----
+    let t = Instant::now();
+    let (raw_samples, sr) = read_wav_mono(&args.wav)?;
+    info!(
+        "wav: {} samples @ {} Hz ({:.2} s)",
+        raw_samples.len(),
+        sr,
+        raw_samples.len() as f64 / sr as f64
+    );
+    let samples_16k = resample_linear(&raw_samples, sr, 16000);
+    let samples_norm = if args.skip_loudness_norm {
+        samples_16k
+    } else {
+        loudness_norm(&samples_16k, 16000)
+    };
+
+    let feat_extractor = WhisperFeatureExtractor::whisper_large_v3();
+    let mel = feat_extractor.extract(&samples_norm, &device).context("mel extract")?;
+    info!("mel: shape {:?}", mel.dims());
+
+    let hiddens = whisper.forward_with_hiddens(&mel).context("Whisper.forward_with_hiddens")?;
+    let video_length = args.num_frames;
+    let full_audio_emb = layer_bucket_and_interpolate(&hiddens, video_length)
+        .context("layer_bucket_and_interpolate")?;
+    // window_audio_emb takes rank-3 (T, 5, D) for single source — squeeze B=1.
+    let full_squeezed = full_audio_emb.squeeze(0).context("squeeze audio_emb")?;
+    let audio_embs = window_audio_emb(&full_squeezed, video_length, 1)
+        .context("window_audio_emb")?;
+    info!(
+        "audio_embs ready in {:.1}s, shape {:?}",
+        t.elapsed().as_secs_f64(),
+        audio_embs.dims()
+    );
+
+    // ---- 7. Encode prompt ----
+    let t = Instant::now();
+    let prompt_out = encode_prompt(
+        &mut tokenizer,
+        &umt5,
+        &[args.prompt.as_str()],
+        Some(&[args.negative_prompt.as_str()]),
+        1,
+        args.max_sequence_length,
+        &device,
+        dtype,
+    )
+    .context("encode_prompt")?;
+    info!("prompt encoded in {:.1}s", t.elapsed().as_secs_f64());
+
+    // ---- 8. Run at2v ----
+    info!(
+        "running at2v: {}x{} x {} frames x {} steps (text_cfg={:.1}, audio_cfg={:.1}, enhance_hf={})",
+        args.height, args.width, args.num_frames, args.steps, args.text_cfg, args.audio_cfg, args.enhance_hf
+    );
+    let t = Instant::now();
+    let mut scheduler =
+        FlowMatchEulerDiscreteScheduler::new(7.0, 1000, &device).context("scheduler")?;
+    let t2v_cfg = T2VConfig::longcat_defaults();
+    let neg_embeds = prompt_out
+        .negative_prompt_embeds
+        .as_ref()
+        .ok_or_else(|| anyhow!("encode_prompt did not return neg embeds"))?;
+    let pos_mask = Some(&prompt_out.prompt_attention_mask);
+    let neg_mask = prompt_out.negative_prompt_attention_mask.as_ref();
+
+    let final_video = generate_at2v_with_embeds(
+        &dit,
+        &vae,
+        &mut scheduler,
+        &prompt_out.prompt_embeds,
+        neg_embeds,
+        pos_mask,
+        neg_mask,
+        &audio_embs,
+        args.height,
+        args.width,
+        args.num_frames,
+        args.steps,
+        args.text_cfg,
+        args.audio_cfg,
+        args.enhance_hf,
+        &t2v_cfg,
+        &device,
+        None,
+        dtype,
+        dtype,
+    )
+    .context("generate_at2v_with_embeds")?;
+    info!("at2v done in {:.1}s, output {:?}", t.elapsed().as_secs_f64(), final_video.dims());
+
+    // ---- 9. Write frames ----
+    let paths = write_batched_frames_to_png(&final_video, &args.output_dir, "frame")
+        .map_err(|e| anyhow!("write_batched_frames_to_png: {e}"))?;
+    info!(
+        "wrote {} PNG frames to {}",
+        paths.len(),
+        args.output_dir.display()
+    );
+
+    println!(
+        "OK: {n} frames in {dir}. Mux with: ffmpeg -framerate 24 -i {dir}/frame_b0_%06d.png \
+         -i {wav} -c:v libx264 -pix_fmt yuv420p out.mp4",
+        n = paths.len(),
+        dir = args.output_dir.display(),
+        wav = args.wav.display(),
+    );
+    Ok(())
+}
