@@ -994,6 +994,19 @@ pub fn denoise_avc_with_kv_cache(
 /// noise in the cond slot" path). `ref_latent` and `use_kv_cache` are
 /// supported via [`generate_avc_with_embeds_ref`] and
 /// [`generate_avc_with_embeds_full`].
+/// **Deprecated thin wrapper** that fixes `use_distill=false` and
+/// `ref_latent=None`. New callers should use
+/// [`generate_avc_with_embeds_ref`] (no kv-cache) or
+/// [`generate_avc_with_embeds_full`] (all knobs exposed) so the avatar
+/// v1.5 distillation schedule actually propagates. Kept for source
+/// compatibility with handover7-era smoke tests; the CLI long-video
+/// loop no longer goes through it. Codex flagged this as a footgun
+/// since the silent `use_distill=false` would otherwise lurk if
+/// someone reached for the shorter signature.
+#[deprecated(
+    note = "Use generate_avc_with_embeds_ref or generate_avc_with_embeds_full \
+            so the use_distill flag actually propagates."
+)]
 #[allow(clippy::too_many_arguments)]
 pub fn generate_avc_with_embeds(
     dit: &LongCatVideoAvatarTransformer3D,
