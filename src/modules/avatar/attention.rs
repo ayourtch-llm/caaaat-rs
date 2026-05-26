@@ -119,7 +119,87 @@ impl SingleStreamAttention {
     ///
     /// Returns the cross-attn output as `(B, N, C)` in `x`'s dtype.
     pub fn forward_t2v(&self, x: &Tensor, cond: &Tensor, n_t: usize) -> Result<Tensor> {
+        self.forward_with_cond_skip(x, cond, n_t, 0)
+            .map(|(_, noise)| noise)
+    }
+
+    /// Avatar-aware audio cross-attn forward. Mirrors
+    /// `tmp/LongCat-Video/longcat_video/modules/avatar/attention.py:442-467`
+    /// (`SingleStreamAttention.forward(x, cond, shape, num_cond_latents,
+    /// ...)`).
+    ///
+    /// Two cases:
+    /// - `num_cond_latents == 0`: standard text-to-video path. Returns
+    ///   `(None, output)` where `output` has shape `(B, N, C)`.
+    /// - `num_cond_latents > 0`: cond frames are skipped: slice `x` to its
+    ///   noise portion `(B, N_noise, C)`, slice the per-frame audio `cond`
+    ///   to drop the cond-frame entries, run cross-attn on noise only.
+    ///   Returns `(Some(zeros (B, N_cond, C)), output_noise (B, N_noise, C))`.
+    ///   The caller concatenates if needed.
+    ///
+    /// `n_t` is the full latent temporal extent (including cond frames).
+    /// This matches the Python `shape[0]` argument.
+    pub fn forward_with_cond_skip(
+        &self,
+        x: &Tensor,
+        cond: &Tensor,
+        n_t: usize,
+        num_cond_latents: usize,
+    ) -> Result<(Option<Tensor>, Tensor)> {
         let (b, n, c) = x.dims3()?;
+        if num_cond_latents == 0 {
+            let out = self.forward_t2v_impl(x, cond, n_t, b, n, c)?;
+            return Ok((None, out));
+        }
+        if num_cond_latents >= n_t {
+            candle_core::bail!(
+                "SingleStreamAttention: num_cond_latents {num_cond_latents} >= n_t {n_t}"
+            );
+        }
+        if n % n_t != 0 {
+            candle_core::bail!(
+                "SingleStreamAttention: N={n} not divisible by n_t={n_t}"
+            );
+        }
+        let s_per_frame = n / n_t;
+        let cond_thw = num_cond_latents * s_per_frame;
+        let noise_n = n - cond_thw;
+        let noise_n_t = n_t - num_cond_latents;
+
+        // Slice x to noise portion.
+        let x_noise = x.narrow(1, cond_thw, noise_n)?.contiguous()?;
+
+        // Slice cond (B*N_t, M, C_a) → reshape (B, N_t, M, C_a) → drop
+        // first num_cond_latents temporal entries → reshape back to
+        // (B*(N_t-num_cond_latents), M, C_a).
+        let (b_cond_full, m, c_cond) = cond.dims3()?;
+        if b_cond_full != b * n_t {
+            candle_core::bail!(
+                "SingleStreamAttention cond batch {b_cond_full} != B*N_t = {}*{} = {}",
+                b, n_t, b * n_t
+            );
+        }
+        let cond_4d = cond.reshape((b, n_t, m, c_cond))?;
+        let cond_noise = cond_4d
+            .narrow(1, num_cond_latents, noise_n_t)?
+            .contiguous()?
+            .reshape((b * noise_n_t, m, c_cond))?;
+
+        let out_noise =
+            self.forward_t2v_impl(&x_noise, &cond_noise, noise_n_t, b, noise_n, c)?;
+        let out_cond = Tensor::zeros((b, cond_thw, c), out_noise.dtype(), out_noise.device())?;
+        Ok((Some(out_cond), out_noise))
+    }
+
+    fn forward_t2v_impl(
+        &self,
+        x: &Tensor,
+        cond: &Tensor,
+        n_t: usize,
+        b: usize,
+        n: usize,
+        c: usize,
+    ) -> Result<Tensor> {
         if c != self.dim {
             candle_core::bail!(
                 "SingleStreamAttention: x last dim {c} != dim {}",

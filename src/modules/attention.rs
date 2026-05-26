@@ -450,6 +450,88 @@ mod tests {
         );
     }
 
+    fn build_random_cross_attention(
+        dim: usize,
+        num_heads: usize,
+        dev: &Device,
+    ) -> MultiHeadCrossAttention {
+        let head_dim = dim / num_heads;
+        let mut map: HashMap<String, Tensor> = HashMap::new();
+        let mut put = |name: &str, t: Tensor| {
+            map.insert(name.to_string(), t);
+        };
+        let q_w = Tensor::randn(0f32, 0.1f32, (dim, dim), dev).unwrap();
+        let q_b = Tensor::zeros((dim,), DType::F32, dev).unwrap();
+        put("q_linear.weight", q_w);
+        put("q_linear.bias", q_b);
+        let kv_w = Tensor::randn(0f32, 0.1f32, (2 * dim, dim), dev).unwrap();
+        let kv_b = Tensor::zeros((2 * dim,), DType::F32, dev).unwrap();
+        put("kv_linear.weight", kv_w);
+        put("kv_linear.bias", kv_b);
+        let proj_w = Tensor::randn(0f32, 0.1f32, (dim, dim), dev).unwrap();
+        let proj_b = Tensor::zeros((dim,), DType::F32, dev).unwrap();
+        put("proj.weight", proj_w);
+        put("proj.bias", proj_b);
+        put(
+            "q_norm.weight",
+            Tensor::ones((head_dim,), DType::F32, dev).unwrap(),
+        );
+        put(
+            "k_norm.weight",
+            Tensor::ones((head_dim,), DType::F32, dev).unwrap(),
+        );
+        let vb = VarBuilder::from_tensors(map, DType::F32, dev);
+        MultiHeadCrossAttention::new(dim, num_heads, vb).unwrap()
+    }
+
+    #[test]
+    fn cross_attn_cond_skip_zeros_cond_and_matches_noise() {
+        // num_cond_latents=1 with t_total=3, so cond_thw = 1 * (N/3) = N/3.
+        // Output cond portion must be exactly zero; output noise portion must
+        // equal forward() on x_noise alone.
+        let dev = Device::Cpu;
+        let attn = build_random_cross_attention(16, 2, &dev);
+        let n_t = 3usize;
+        let s_per_frame = 4usize;
+        let n = n_t * s_per_frame;
+        let x = Tensor::randn(0f32, 0.5f32, (1, n, 16), &dev).unwrap();
+        let cond = Tensor::randn(0f32, 0.5f32, (1, 5, 16), &dev).unwrap();
+        let out_skip = attn.forward_with_cond_skip(&x, &cond, 1, n_t).unwrap();
+        assert_eq!(out_skip.dims(), &[1, n, 16]);
+
+        // cond portion should be zero
+        let cond_thw = s_per_frame;
+        let cond_part = out_skip.narrow(1, 0, cond_thw).unwrap();
+        let max_cond = cond_part
+            .abs()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(max_cond < 1e-7, "cond portion not zero: {max_cond}");
+
+        // noise portion should match dense forward on x_noise
+        let x_noise = x.narrow(1, cond_thw, n - cond_thw).unwrap().contiguous().unwrap();
+        let out_dense = attn.forward(&x_noise, &cond).unwrap();
+        let noise_part = out_skip.narrow(1, cond_thw, n - cond_thw).unwrap();
+        let diff = (noise_part - out_dense).unwrap().abs().unwrap();
+        let max = diff
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(max < 1e-5, "noise portion mismatch: {max}");
+    }
+
     #[test]
     fn forward_with_cond_num_cond_1_handles_cond_then_noise() {
         // Just ensure the num_cond_latents=1 branch runs and produces a
@@ -555,7 +637,66 @@ impl MultiHeadCrossAttention {
     /// either trim per-batch beforehand or extend this with an explicit
     /// attention mask.
     pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
+        self.forward_with_cond_skip(x, cond, 0, 0)
+    }
+
+    /// Variant of [`Self::forward`] that skips the leading
+    /// `num_cond_latents * H * W` query tokens (anchored / conditioning
+    /// frames). Mirrors `attention.py:255-276`
+    /// (`MultiHeadCrossAttention.forward(num_cond_latents=..., shape=...)`):
+    /// the cond portion of the output is zero-padded, only the noise
+    /// portion is actually cross-attended to `cond`.
+    ///
+    /// `t_total` is the temporal extent of the latent grid (so
+    /// `num_cond_thw = num_cond_latents * (N / t_total)`). Pass
+    /// `num_cond_latents=0` to disable the skip (standard cross-attn).
+    pub fn forward_with_cond_skip(
+        &self,
+        x: &Tensor,
+        cond: &Tensor,
+        num_cond_latents: usize,
+        t_total: usize,
+    ) -> Result<Tensor> {
         let (b, n, c) = x.dims3()?;
+        if num_cond_latents == 0 {
+            return self.forward_dense(x, cond, b, n, c);
+        }
+        if t_total == 0 {
+            candle_core::bail!(
+                "MultiHeadCrossAttention: t_total must be > 0 when num_cond_latents > 0"
+            );
+        }
+        if n % t_total != 0 {
+            candle_core::bail!(
+                "MultiHeadCrossAttention: N={n} not divisible by t_total={t_total}"
+            );
+        }
+        let s_per_frame = n / t_total;
+        let cond_thw = num_cond_latents * s_per_frame;
+        if cond_thw > n {
+            candle_core::bail!(
+                "MultiHeadCrossAttention: cond_thw {cond_thw} > N {n}"
+            );
+        }
+        let noise_n = n - cond_thw;
+        if noise_n == 0 {
+            // No noise to process → output is all zeros.
+            return Tensor::zeros((b, n, c), x.dtype(), x.device());
+        }
+        let x_noise = x.narrow(1, cond_thw, noise_n)?.contiguous()?;
+        let out_noise = self.forward_dense(&x_noise, cond, b, noise_n, c)?;
+        let pad = Tensor::zeros((b, cond_thw, c), out_noise.dtype(), out_noise.device())?;
+        Tensor::cat(&[&pad, &out_noise], 1)
+    }
+
+    fn forward_dense(
+        &self,
+        x: &Tensor,
+        cond: &Tensor,
+        b: usize,
+        n: usize,
+        c: usize,
+    ) -> Result<Tensor> {
         let (b_c, m, c_c) = cond.dims3()?;
         if b != b_c || c != c_c || c != self.dim {
             candle_core::bail!(

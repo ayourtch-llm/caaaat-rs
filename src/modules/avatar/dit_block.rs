@@ -25,7 +25,7 @@ use candle_nn::{Linear, VarBuilder, linear};
 
 use super::attention::SingleStreamAttention;
 use super::blocks as _avatar_blocks; // documentation crumb; unused at runtime
-use crate::modules::attention::{Attention, MultiHeadCrossAttention};
+use crate::modules::attention::{Attention, AttnCondArgs, MultiHeadCrossAttention};
 use crate::modules::blocks::{FeedForwardSwiGLU, LayerNormFp32, modulate_layernorm};
 
 /// Audio-conditioned DiT block. Mirrors
@@ -126,15 +126,8 @@ impl LongCatAvatarSingleStreamBlock {
         })
     }
 
-    /// Forward, text-to-video path.
-    ///
-    /// Shapes:
-    ///   - `x`: `(B, N, C)` with `N = T*H*W`
-    ///   - `y`: `(B, M_text, C)` uniform-length text conditioning
-    ///   - `t`: `(B, T, adaln_tembed_dim)` per-frame timestep embedding
-    ///   - `audio_hidden_states`: `(B*T, M_audio, output_dim)` — already
-    ///     rearranged to (b*t)-batched form by the caller.
-    ///   - `grid_size`: `(T, H, W)` latent grid
+    /// Forward, text-to-video path. Convenience wrapper around
+    /// [`Self::forward_with_cond`] with all conditioning disabled.
     pub fn forward(
         &self,
         x: &Tensor,
@@ -143,35 +136,92 @@ impl LongCatAvatarSingleStreamBlock {
         audio_hidden_states: &Tensor,
         grid_size: (usize, usize, usize),
     ) -> Result<Tensor> {
+        let (out, _kv) = self.forward_with_cond(
+            x,
+            y,
+            t,
+            audio_hidden_states,
+            grid_size,
+            &BlockCondArgs::default(),
+        )?;
+        Ok(out)
+    }
+
+    /// Avatar-aware forward with optional condition-latent attention masking
+    /// and KV-cache I/O. Mirrors
+    /// `tmp/LongCat-Video/longcat_video/modules/avatar/longcat_video_dit_avatar.py:96-191`
+    /// for the singletalk path (no `ref_target_masks` / no
+    /// `mask_frame_range`).
+    ///
+    /// `grid_size = (T_block, H, W)` where:
+    /// - **Cache populate / no-cache path:** `T_block = T_total` and `x`
+    ///   has shape `(B, T_total*H*W, C)`. `t` has temporal length
+    ///   `T_total`. Self-attn uses [`Attention::forward_with_cond`], with
+    ///   `return_kv = args.return_kv` to capture the cond K/V.
+    /// - **Cached path:** `T_block = T_noise` and `x` has shape
+    ///   `(B, T_noise*H*W, C)`. `t` has temporal length `T_noise`.
+    ///   Self-attn uses [`Attention::forward_with_kv_cache`] with
+    ///   `grid_size = (T_total, H, W)` derived from
+    ///   `T_block + num_cond_latents`. Text/audio cross-attn run with
+    ///   `num_cond_latents = 0` since `x` is already noise-only.
+    ///
+    /// When `args.skip_crs_attn` is true, both cross-attentions are bypassed
+    /// (matches the `_cache_clean_latents` warm-up call which uses empty
+    /// text + audio embeddings).
+    pub fn forward_with_cond(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        t: &Tensor,
+        audio_hidden_states: &Tensor,
+        grid_size: (usize, usize, usize),
+        args: &BlockCondArgs,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
         let x_dtype = x.dtype();
         let (b, n, c) = x.dims3()?;
-        let (t_dim, _, _) = grid_size;
-        if n % t_dim != 0 {
-            candle_core::bail!("seq dim {n} not divisible by T={t_dim}");
+        let (t_block, h_dim, w_dim) = grid_size;
+        if n != t_block * h_dim * w_dim {
+            candle_core::bail!(
+                "seq dim {n} != T*H*W = {t_block}*{h_dim}*{w_dim} = {}",
+                t_block * h_dim * w_dim
+            );
         }
-        let s_per_frame = n / t_dim;
+        let s_per_frame = h_dim * w_dim;
 
-        // AdaLN (6 mods, fp32) — same dance as the base block.
+        // AdaLN (6 mods, fp32) — operate on whatever T is in t.
         let t_f32 = t.to_dtype(DType::F32)?;
         let t_silu = candle_nn::ops::silu(&t_f32)?;
-        let mod_params = self.adaln_linear.forward(&t_silu)?.unsqueeze(2)?; // (B, T, 1, 6C)
+        let mod_params = self.adaln_linear.forward(&t_silu)?.unsqueeze(2)?; // (B, T_block, 1, 6C)
         let chunks: Vec<Tensor> = mod_params.chunk(6, D::Minus1)?;
         let [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp] = [
             &chunks[0], &chunks[1], &chunks[2], &chunks[3], &chunks[4], &chunks[5],
         ];
 
-        // Audio AdaLN (3 mods, fp32).
-        let audio_mod = self.audio_adaln_linear.forward(&t_silu)?.unsqueeze(2)?; // (B, T, 1, 3C)
-        let achunks: Vec<Tensor> = audio_mod.chunk(3, D::Minus1)?;
-        let [audio_shift, audio_scale, audio_gate] =
-            [&achunks[0], &achunks[1], &achunks[2]];
-
-        // --- self-attention (same as base) ---
-        let x4 = x.reshape((b, t_dim, s_per_frame, c))?;
+        // --- self-attention with cond branches / kv cache ---
+        let x4 = x.reshape((b, t_block, s_per_frame, c))?;
         let x_m = modulate_layernorm(&self.mod_norm_attn, &x4, shift_msa, scale_msa)?
             .reshape((b, n, c))?;
-        let x_s = self.attn.forward(&x_m, grid_size)?;
-        let x_s4 = x_s.reshape((b, t_dim, s_per_frame, c))?;
+        // Build AttnCondArgs from the block args.
+        let attn_args = AttnCondArgs {
+            num_cond_latents: args.num_cond_latents,
+            num_ref_latents: args.num_ref_latents,
+            ref_img_index: args.ref_img_index,
+            return_kv: args.return_kv,
+        };
+        let (x_s, kv_out) = if let Some(kv_cache) = args.kv_cache {
+            // Cached path: `x` is noise only, attention sees the full grid
+            // (T_block + num_cond_latents).
+            let full_grid = (t_block + args.num_cond_latents, h_dim, w_dim);
+            let out = self
+                .attn
+                .forward_with_kv_cache(&x_m, full_grid, kv_cache, &attn_args)?;
+            (out, None)
+        } else {
+            let (out, kv) =
+                self.attn.forward_with_cond(&x_m, grid_size, &attn_args)?;
+            (out, kv)
+        };
+        let x_s4 = x_s.reshape((b, t_block, s_per_frame, c))?;
         let gated = gate_msa
             .to_dtype(DType::F32)?
             .broadcast_mul(&x_s4.to_dtype(DType::F32)?)?;
@@ -179,53 +229,158 @@ impl LongCatAvatarSingleStreamBlock {
             .reshape((b, n, c))?
             .to_dtype(x_dtype)?;
 
-        // --- text cross-attention (same as base) ---
-        let pre_norm = self.pre_crs_attn_norm.forward(&x_after_attn)?;
-        let x_after_cross =
-            (x_after_attn + self.cross_attn.forward(&pre_norm, y)?)?;
+        if args.skip_crs_attn {
+            // For cache-population calls we still need to run the FFN to
+            // produce a valid output even if cross-attns are skipped.
+            return self
+                .ffn_path(&x_after_attn, shift_mlp, scale_mlp, gate_mlp, t_block, s_per_frame)
+                .map(|out| (out, kv_out));
+        }
 
-        // --- audio cross-attention (new) ---
-        // pre_video_crs_attn_norm(x) → SingleStreamAttention with the
-        // (optionally normalized) audio_hidden_states.
+        // --- text cross-attention ---
+        // When kv_cache was used, x is noise-only — pass num_cond_latents=0
+        // to skip the cond-skip path inside MultiHeadCrossAttention.
+        let cross_cond = if args.kv_cache.is_some() {
+            0
+        } else {
+            args.num_cond_latents
+        };
+        let pre_norm = self.pre_crs_attn_norm.forward(&x_after_attn)?;
+        let cross_out =
+            self.cross_attn
+                .forward_with_cond_skip(&pre_norm, y, cross_cond, t_block)?;
+        let x_after_cross = (x_after_attn + cross_out)?;
+
+        // --- audio cross-attention ---
+        // Same logic: when caching, x is noise-only, so num_cond_latents=0
+        // for audio_cross_attn. When not caching, we need the cond skip.
         let video_normed = self.pre_video_crs_attn_norm.forward(&x_after_cross)?;
         let audio_normed = match &self.pre_audio_crs_attn_norm {
             Some(n) => n.forward(audio_hidden_states)?,
             None => audio_hidden_states.clone(),
         };
-        let audio_out = self
-            .audio_cross_attn
-            .forward_t2v(&video_normed, &audio_normed, t_dim)?; // (B, N, C)
+        let audio_cond_latents = if args.kv_cache.is_some() {
+            0
+        } else {
+            args.num_cond_latents
+        };
+        // SingleStreamAttention sees the FULL latent_shape temporal extent.
+        // In the cached path that's still t_block (which equals T_noise).
+        let full_t_for_audio = if args.kv_cache.is_some() {
+            t_block + args.num_cond_latents
+        } else {
+            t_block
+        };
+        let (audio_cond_pad, audio_out_noise) = self.audio_cross_attn.forward_with_cond_skip(
+            &video_normed,
+            &audio_normed,
+            full_t_for_audio,
+            audio_cond_latents,
+        )?;
 
-        // Modulate the audio output with audio_shift/audio_scale, then gate.
-        let audio_out4 = audio_out.reshape((b, t_dim, s_per_frame, c))?;
+        // The audio_modulated path in Python applies the audio_adaln on the
+        // NOISE portion only (t[:, num_cond_latents:]). Slice the adaLN
+        // mod_params here to match. In the cached path the time tensor is
+        // already noise-only, so slice with audio_cond_latents=0 → full t.
+        let audio_t = if audio_cond_latents > 0 {
+            t.narrow(1, audio_cond_latents, t_block - audio_cond_latents)?
+                .contiguous()?
+        } else {
+            t.clone()
+        };
+        let audio_t_f32 = audio_t.to_dtype(DType::F32)?;
+        let audio_t_silu = candle_nn::ops::silu(&audio_t_f32)?;
+        let audio_mod = self.audio_adaln_linear.forward(&audio_t_silu)?.unsqueeze(2)?;
+        let achunks: Vec<Tensor> = audio_mod.chunk(3, D::Minus1)?;
+        let [audio_shift, audio_scale, audio_gate] =
+            [&achunks[0], &achunks[1], &achunks[2]];
+
+        let audio_noise_t = full_t_for_audio - audio_cond_latents;
+        let audio_noise_n = audio_noise_t * s_per_frame;
+        let audio_noise4 = audio_out_noise
+            .reshape((b, audio_noise_t, s_per_frame, c))?;
         let audio_modulated = modulate_layernorm(
             &self.mod_norm_attn,
-            &audio_out4,
+            &audio_noise4,
             audio_shift,
             audio_scale,
         )?;
         let audio_gated = audio_gate
             .to_dtype(DType::F32)?
             .broadcast_mul(&audio_modulated.to_dtype(DType::F32)?)?
-            .reshape((b, n, c))?;
-        let x_after_audio = (x_after_cross.to_dtype(DType::F32)? + audio_gated)?
+            .reshape((b, audio_noise_n, c))?
             .to_dtype(x_dtype)?;
 
-        // --- FFN (same as base) ---
-        let x4 = x_after_audio.reshape((b, t_dim, s_per_frame, c))?;
+        // Concatenate cond pad (zeros) + audio_gated to get full-length add.
+        let audio_add_x = if let Some(pad) = audio_cond_pad {
+            Tensor::cat(&[&pad.to_dtype(x_dtype)?, &audio_gated], 1)?
+        } else {
+            audio_gated
+        };
+        let x_after_audio = (x_after_cross + audio_add_x)?;
+
+        // --- FFN ---
+        let out = self.ffn_path(
+            &x_after_audio,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+            t_block,
+            s_per_frame,
+        )?;
+        Ok((out, kv_out))
+    }
+
+    fn ffn_path(
+        &self,
+        x: &Tensor,
+        shift_mlp: &Tensor,
+        scale_mlp: &Tensor,
+        gate_mlp: &Tensor,
+        t_block: usize,
+        s_per_frame: usize,
+    ) -> Result<Tensor> {
+        let x_dtype = x.dtype();
+        let (b, n, c) = x.dims3()?;
+        let x4 = x.reshape((b, t_block, s_per_frame, c))?;
         let x_m = modulate_layernorm(&self.mod_norm_ffn, &x4, shift_mlp, scale_mlp)?
             .reshape((b, n, c))?;
         let x_s = self.ffn.forward(&x_m)?;
-        let x_s4 = x_s.reshape((b, t_dim, s_per_frame, c))?;
+        let x_s4 = x_s.reshape((b, t_block, s_per_frame, c))?;
         let gated = gate_mlp
             .to_dtype(DType::F32)?
             .broadcast_mul(&x_s4.to_dtype(DType::F32)?)?;
         let out = (x4.to_dtype(DType::F32)? + gated)?
             .reshape((b, n, c))?
             .to_dtype(x_dtype)?;
-
         Ok(out)
     }
+}
+
+/// Conditioning arguments for [`LongCatAvatarSingleStreamBlock::forward_with_cond`].
+#[derive(Debug, Clone, Default)]
+pub struct BlockCondArgs<'a> {
+    /// Number of leading latent frames that are conditioning (ref +
+    /// cond_videos). Used by both self-attn and cross-attns when
+    /// `kv_cache` is None. When `kv_cache` is Some, the block treats `x`
+    /// as noise-only and routes `num_cond_latents` to the cache lookup
+    /// only.
+    pub num_cond_latents: usize,
+    /// How many of the leading frames are reference anchors. Used by the
+    /// avatar-style RoPE remap.
+    pub num_ref_latents: usize,
+    /// Reference-frame temporal coordinate in the RoPE grid.
+    pub ref_img_index: Option<usize>,
+    /// Pre-populated `(k_cache, v_cache)` from a prior
+    /// `forward_with_cond(return_kv=true, num_cond_latents=cond_only)`.
+    /// When Some, `x` must be noise-only and grid_size must reflect the
+    /// noise temporal extent.
+    pub kv_cache: Option<&'a (Tensor, Tensor)>,
+    /// Capture the un-roped self-attn K/V on this call (used by the
+    /// cache-population pass).
+    pub return_kv: bool,
+    /// Skip text + audio cross-attns. Used by `_cache_clean_latents`.
+    pub skip_crs_attn: bool,
 }
 
 // `super::blocks` (AudioProjModel) is imported only for documentation /
