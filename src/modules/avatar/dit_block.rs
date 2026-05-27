@@ -150,8 +150,9 @@ impl LongCatAvatarSingleStreamBlock {
     /// Avatar-aware forward with optional condition-latent attention masking
     /// and KV-cache I/O. Mirrors
     /// `tmp/LongCat-Video/longcat_video/modules/avatar/longcat_video_dit_avatar.py:96-191`
-    /// for the singletalk path (no `ref_target_masks` / no
-    /// `mask_frame_range`).
+    /// for the singletalk path (no `ref_target_masks`).
+    /// `mask_frame_range > 0` IS supported here — the field is threaded
+    /// into the self-attention layer.
     ///
     /// `grid_size = (T_block, H, W)` where:
     /// - **Cache populate / no-cache path:** `T_block = T_total` and `x`
