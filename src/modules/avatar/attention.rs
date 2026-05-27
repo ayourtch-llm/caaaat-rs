@@ -332,8 +332,12 @@ impl SingleStreamAttention {
         // Multitalk-mode rope_1d on encoder_k: per-audio-token positions
         // tagged with which human each token belongs to. Mirrors
         // `attention.py:374-391`.
-        if x_ref_attn_map.is_some() {
-            let encoder_pos = self.compute_encoder_pos(m, n_t, human_num, k.device())?;
+        if let Some(attn_map) = x_ref_attn_map {
+            // Python `attention.py:380` keys `background_pos` off
+            // `x_ref_attn_map.shape[0]` (= class_num), not `human_num`.
+            // Pass it down so the >3-class case matches upstream.
+            let class_num = attn_map.dim(0)?;
+            let encoder_pos = self.compute_encoder_pos(m, n_t, human_num, class_num, k.device())?;
             let k_unfolded = k
                 .reshape((b, n_t, self.num_heads, m, self.head_dim))?
                 .transpose(1, 2)?
@@ -439,25 +443,32 @@ impl SingleStreamAttention {
     /// Compute the per-token rope_1d position vector for the audio encoder
     /// k. Mirrors `attention.py:376-388`. Returns a rank-1 tensor of length
     /// `N_t * M_audio`.
+    ///
+    /// `class_num` is `x_ref_attn_map.shape[0]` from the caller and drives
+    /// the background-position selection (`rope_bak` when `class_num <= 3`,
+    /// `100` otherwise) — Python uses this rather than `human_num` per
+    /// `attention.py:380`. In the typical case one mask per human these
+    /// are the same value; the `class_num > 3 && human_num <= 3` edge
+    /// case matters only if a caller surfaces more masks than speakers.
     fn compute_encoder_pos(
         &self,
         m: usize,
         n_t: usize,
         human_num: Option<usize>,
+        class_num: usize,
         device: &candle_core::Device,
     ) -> Result<Tensor> {
         let human1_pos = (self.rope_h1.0 as f32 + self.rope_h1.1 as f32) / 2.0;
         let human2_pos = (self.rope_h2.0 as f32 + self.rope_h2.1 as f32) / 2.0;
+        let background_pos = if class_num <= 3 {
+            self.rope_bak as f32
+        } else {
+            100.0
+        };
 
         let mut per_frame = vec![0f32; m];
         match human_num {
             Some(hn) if hn > 2 => {
-                // class_num <= 3 branch uses rope_bak; otherwise 100. We
-                // don't have class_num at this call site, so default to
-                // rope_bak. This is OK because `attention.py:380` uses
-                // x_ref_attn_map.shape[0] which == human_num in the
-                // mainstream multitalk-with-3+ case.
-                let background_pos = if hn <= 3 { self.rope_bak as f32 } else { 100.0 };
                 let tokens_per_human = m / hn;
                 for i in 0..tokens_per_human {
                     per_frame[i] = human1_pos;
@@ -624,7 +635,11 @@ mod tests {
         // human_num=None / Some(2) → split in half.
         let n_t = 3usize;
         let m = 8usize;
-        let pos = attn.compute_encoder_pos(m, n_t, None, &dev).unwrap();
+        // class_num=2 (the mainstream case where it equals human_num).
+        let pos = attn.compute_encoder_pos(m, n_t, None, 2, &dev).unwrap();
+        // Sanity: when class_num > 3 the background_pos slot becomes 100
+        // (Python `attention.py:380`), but the 2-speaker path doesn't use
+        // background slots — so the test below stays unchanged.
         assert_eq!(pos.dims(), &[n_t * m]);
         let v: Vec<f32> = pos.to_vec1().unwrap();
         // human1_pos = mean(0,4) = 2.0; human2_pos = mean(20,24) = 22.0.
@@ -636,6 +651,36 @@ mod tests {
             for j in m / 2..m {
                 assert!((v[frame * m + j] - 22.0).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn compute_encoder_pos_background_uses_class_num_not_human_num() {
+        // Python `attention.py:380` keys the background_pos value off
+        // `x_ref_attn_map.shape[0]` (= class_num). With class_num > 3 it
+        // becomes 100; with class_num <= 3 it stays at rope_bak (=12 for
+        // class_range=24). This test pins that the Rust port uses
+        // class_num for the switch even when human_num <= 3.
+        let dev = Device::Cpu;
+        let attn = build_random_single_stream(16, 12, 2, &dev);
+        let n_t = 1usize;
+        let m = 9usize; // divisible by 3 humans
+        // 3 humans, class_num=3 → background_pos = rope_bak = 12.
+        let pos3 = attn
+            .compute_encoder_pos(m, n_t, Some(3), 3, &dev)
+            .unwrap();
+        let v3: Vec<f32> = pos3.to_vec1().unwrap();
+        // Last m/3 tokens should be the background slot (rope_bak=12).
+        for j in 2 * (m / 3)..m {
+            assert!((v3[j] - 12.0).abs() < 1e-6, "rope_bak slot {j}: {}", v3[j]);
+        }
+        // Same human_num, class_num=4 → background_pos = 100.
+        let pos4 = attn
+            .compute_encoder_pos(m, n_t, Some(3), 4, &dev)
+            .unwrap();
+        let v4: Vec<f32> = pos4.to_vec1().unwrap();
+        for j in 2 * (m / 3)..m {
+            assert!((v4[j] - 100.0).abs() < 1e-6, "100 slot {j}: {}", v4[j]);
         }
     }
 
