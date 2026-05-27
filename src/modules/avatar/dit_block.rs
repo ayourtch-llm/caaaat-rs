@@ -206,6 +206,7 @@ impl LongCatAvatarSingleStreamBlock {
             num_cond_latents: args.num_cond_latents,
             num_ref_latents: args.num_ref_latents,
             ref_img_index: args.ref_img_index,
+            mask_frame_range: args.mask_frame_range,
             return_kv: args.return_kv,
         };
         let (x_s, kv_out) = if let Some(kv_cache) = args.kv_cache {
@@ -375,6 +376,9 @@ pub struct BlockCondArgs<'a> {
     pub num_ref_latents: usize,
     /// Reference-frame temporal coordinate in the RoPE grid.
     pub ref_img_index: Option<usize>,
+    /// Frame-range BSA close-toggle (passed to the self-attention layer).
+    /// See [`crate::modules::attention::AttnCondArgs::mask_frame_range`].
+    pub mask_frame_range: usize,
     /// Pre-populated `(k_cache, v_cache)` from a prior
     /// `forward_with_cond(return_kv=true, num_cond_latents=cond_only)`.
     /// When Some, `x` must be noise-only and grid_size must reflect the

@@ -12,7 +12,6 @@
 //!   - block-sparse attention path is dropped (custom CUDA kernel)
 //!   - Ulysses context-parallel (multi-GPU) is dropped — cp_split_hw=(1,1)
 //!   - `ref_target_masks` (multitalk-mode CFG) is not threaded
-//!   - `mask_frame_range > 0` (frame-range bsa) is rejected explicitly
 //!
 //! What landed in the avatar-1.5 parity pass:
 //!   - `num_cond_latents` branching (image-to-video + video continuation)
@@ -76,9 +75,10 @@ impl Attention {
     /// Avatar-style forward with optional condition-latent attention masking
     /// and KV-cache return path. Mirrors
     /// `tmp/LongCat-Video/longcat_video/modules/avatar/attention.py:88-214`
-    /// for the cases that drop `ref_target_masks` (multitalk) and
-    /// `mask_frame_range > 0` (frame-range bsa shenanigans). Both punts are
-    /// flagged in the implementation and are additive when needed.
+    /// for the cases that drop `ref_target_masks` (multitalk). The
+    /// `mask_frame_range > 0` frame-range path IS supported here; the
+    /// BSA-disable step in the Python original is a no-op for us because
+    /// the Rust port has no BSA backend.
     ///
     /// Branches based on `args.num_cond_latents`:
     /// - `0` → standard text-to-video self-attention (same as [`Self::forward`]).
@@ -186,13 +186,14 @@ impl Attention {
                 x_cond
             }
         } else {
-            // video continuation: ref → ref, cond → cond, noise → all.
-            // Mirrors attention.py:149-194 with mask_frame_range=0
-            // (mask_frame_range > 0 + bsa is a future port).
+            // video continuation: ref → ref, cond → cond, noise → all
+            // (with optional front/maskref/back split when mask_frame_range>0).
+            // Mirrors attention.py:149-194.
             let s_per_frame = n / t;
             let cond_thw = args.num_cond_latents * s_per_frame;
             let ref_thw = args.num_ref_latents * s_per_frame;
             let noise_thw = n - cond_thw;
+            let num_noisy_frames = t - args.num_cond_latents;
 
             let mut parts: Vec<Tensor> = Vec::with_capacity(3);
 
@@ -217,9 +218,52 @@ impl Attention {
 
             if noise_thw > 0 {
                 let q_noise = q.narrow(2, cond_thw, noise_thw)?.contiguous()?;
-                let x_noise =
-                    scaled_dot_product_attention(&q_noise, &k, &v, self.head_dim)?;
-                parts.push(x_noise);
+                let mask_range = compute_mask_range(
+                    args.mask_frame_range,
+                    args.ref_img_index,
+                    args.num_cond_latents,
+                    args.num_ref_latents,
+                    num_noisy_frames,
+                );
+                if let Some((start_f, end_f)) = mask_range {
+                    // Front/maskref/back split: maskref attends only to
+                    // non-ref k/v (cond + noise); front+back attend to all.
+                    let start_pos = start_f * s_per_frame;
+                    let end_pos = end_f * s_per_frame;
+                    let k_non_ref = k.narrow(2, ref_thw, n - ref_thw)?.contiguous()?;
+                    let v_non_ref = v.narrow(2, ref_thw, n - ref_thw)?.contiguous()?;
+                    let mut noise_parts: Vec<Tensor> = Vec::with_capacity(3);
+                    if start_pos > 0 {
+                        let q_front = q_noise.narrow(2, 0, start_pos)?.contiguous()?;
+                        let x_front =
+                            scaled_dot_product_attention(&q_front, &k, &v, self.head_dim)?;
+                        noise_parts.push(x_front);
+                    }
+                    let q_mask = q_noise
+                        .narrow(2, start_pos, end_pos - start_pos)?
+                        .contiguous()?;
+                    let x_mask = scaled_dot_product_attention(
+                        &q_mask,
+                        &k_non_ref,
+                        &v_non_ref,
+                        self.head_dim,
+                    )?;
+                    noise_parts.push(x_mask);
+                    if end_pos < noise_thw {
+                        let q_back = q_noise
+                            .narrow(2, end_pos, noise_thw - end_pos)?
+                            .contiguous()?;
+                        let x_back =
+                            scaled_dot_product_attention(&q_back, &k, &v, self.head_dim)?;
+                        noise_parts.push(x_back);
+                    }
+                    let noise_refs: Vec<&Tensor> = noise_parts.iter().collect();
+                    parts.push(Tensor::cat(&noise_refs, 2)?);
+                } else {
+                    let x_noise =
+                        scaled_dot_product_attention(&q_noise, &k, &v, self.head_dim)?;
+                    parts.push(x_noise);
+                }
             }
 
             let refs: Vec<&Tensor> = parts.iter().collect();
@@ -248,9 +292,10 @@ impl Attention {
     /// 4. Runs attention `q (noise) @ k_full @ v_full`.
     ///
     /// `args.return_kv` is ignored on this path — the cache was populated
-    /// by a separate `forward_with_cond(return_kv=true)` call. Passing
-    /// `args.mask_frame_range > 0` is currently not supported (returns an
-    /// error so the caller can opt out cleanly).
+    /// by a separate `forward_with_cond(return_kv=true)` call.
+    /// `args.mask_frame_range > 0` triggers the same front/maskref/back
+    /// split as the non-cached path, mirroring
+    /// `attention.py:240-265` (cached `forward_with_kv_cache`).
     pub fn forward_with_kv_cache(
         &self,
         x: &Tensor,
@@ -274,8 +319,7 @@ impl Attention {
         if args.num_cond_latents == 0 {
             candle_core::bail!("forward_with_kv_cache requires num_cond_latents > 0");
         }
-        // mask_frame_range is the only feature flag we explicitly refuse for now.
-        // (multitalk's ref_target_masks not threaded — args has no field for it.)
+        // (multitalk's ref_target_masks is still not threaded — args has no field for it.)
 
         // 1. qkv projection from x only.
         let qkv = self.qkv.forward(x)?;
@@ -350,10 +394,83 @@ impl Attention {
         };
         let q_rot = q_padded_rot.narrow(2, k_cache_seq, n_noise)?.contiguous()?;
 
-        // 4. Attention: q (noise only) attends to k_full / v_full (cond + noise).
-        let out = scaled_dot_product_attention(&q_rot, &k_full_rot, &v_full, self.head_dim)?;
+        // 4. Attention: q (noise only) attends to k_full / v_full (cond + noise),
+        //    optionally split front/maskref/back when mask_frame_range>0.
+        //    In the cached branch the noise-only T is the "num_noisy_frames"
+        //    (Python attention.py:241 sets num_noisy_frames=N_t with N_t being
+        //    the noise-only T passed in `shape`).
+        let num_noisy_frames = t - args.num_cond_latents;
+        let mask_range = compute_mask_range(
+            args.mask_frame_range,
+            args.ref_img_index,
+            args.num_cond_latents,
+            args.num_ref_latents,
+            num_noisy_frames,
+        );
+        let out = if let Some((start_f, end_f)) = mask_range {
+            let ref_thw = args.num_ref_latents * s_per_frame;
+            let start_pos = start_f * s_per_frame;
+            let end_pos = end_f * s_per_frame;
+            let n_full = k_full_rot.dim(2)?;
+            let k_non_ref = k_full_rot.narrow(2, ref_thw, n_full - ref_thw)?.contiguous()?;
+            let v_non_ref = v_full.narrow(2, ref_thw, n_full - ref_thw)?.contiguous()?;
+            let mut noise_parts: Vec<Tensor> = Vec::with_capacity(3);
+            if start_pos > 0 {
+                let q_front = q_rot.narrow(2, 0, start_pos)?.contiguous()?;
+                let x_front = scaled_dot_product_attention(
+                    &q_front, &k_full_rot, &v_full, self.head_dim,
+                )?;
+                noise_parts.push(x_front);
+            }
+            let q_mask = q_rot.narrow(2, start_pos, end_pos - start_pos)?.contiguous()?;
+            let x_mask = scaled_dot_product_attention(
+                &q_mask, &k_non_ref, &v_non_ref, self.head_dim,
+            )?;
+            noise_parts.push(x_mask);
+            if end_pos < n_noise {
+                let q_back = q_rot.narrow(2, end_pos, n_noise - end_pos)?.contiguous()?;
+                let x_back = scaled_dot_product_attention(
+                    &q_back, &k_full_rot, &v_full, self.head_dim,
+                )?;
+                noise_parts.push(x_back);
+            }
+            let refs: Vec<&Tensor> = noise_parts.iter().collect();
+            Tensor::cat(&refs, 2)?
+        } else {
+            scaled_dot_product_attention(&q_rot, &k_full_rot, &v_full, self.head_dim)?
+        };
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n_noise, c))?;
         self.proj.forward(&out)
+    }
+}
+
+/// Compute the noise-frame range `[start, end)` that should attend only to
+/// the non-reference K/V slots when `mask_frame_range > 0`. Mirrors
+/// `attention.py:170-174` (non-cached) / `:241-246` (cached).
+///
+/// Returns `None` when the feature is disabled (`mask_frame_range == 0`,
+/// no `ref_img_index`) or the computed range is invalid (negative start,
+/// non-positive width, or beyond the noise tail).
+fn compute_mask_range(
+    mask_frame_range: usize,
+    ref_img_index: Option<usize>,
+    num_cond_latents: usize,
+    num_ref_latents: usize,
+    num_noisy_frames: usize,
+) -> Option<(usize, usize)> {
+    if mask_frame_range == 0 {
+        return None;
+    }
+    let ri = ref_img_index? as i64;
+    let m = mask_frame_range as i64;
+    let nc = num_cond_latents as i64;
+    let nr = num_ref_latents as i64;
+    let start = ri - m - nc + nr;
+    let end = ri + m - nc + nr + 1;
+    if start >= 0 && end > start && end <= num_noisy_frames as i64 {
+        Some((start as usize, end as usize))
+    } else {
+        None
     }
 }
 
@@ -429,6 +546,7 @@ mod tests {
             num_cond_latents: 1,
             num_ref_latents: 0,
             ref_img_index: None,
+            mask_frame_range: 0,
             return_kv: true,
         };
         let (out_full, kv) = attn.forward_with_cond(&x, grid, &args).unwrap();
@@ -557,6 +675,168 @@ mod tests {
     }
 
     #[test]
+    fn forward_with_kv_cache_mask_frame_range_matches_full_forward() {
+        // Self-consistency: forward_with_cond(return_kv=true, mask=1) on the
+        // full grid produces some "noise output". forward_with_kv_cache with
+        // the cached cond K/V and mask=1 on the noise-only slice should
+        // produce the same noise output, including the maskref rows that
+        // skip ref attention.
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        // T=7, H=W=2 → 28 seq, s_per_frame=4.
+        // num_cond=2, num_ref=1, ref_img_index=3, mask=1 → maskref active
+        // (start=1, end=4 → front=1f, maskref=3f, back=1f).
+        let grid = (7usize, 2usize, 2usize);
+        let s = grid.0 * grid.1 * grid.2;
+        let x = Tensor::randn(0f32, 0.4f32, (1, s, 16), &dev).unwrap();
+        let args = AttnCondArgs {
+            num_cond_latents: 2,
+            num_ref_latents: 1,
+            ref_img_index: Some(3),
+            mask_frame_range: 1,
+            return_kv: true,
+        };
+        let (out_full, kv) = attn.forward_with_cond(&x, grid, &args).unwrap();
+        let (k_cache_full, v_cache_full) = kv.expect("kv cache");
+
+        let cond_thw = args.num_cond_latents * grid.1 * grid.2;
+        let noise_thw = s - cond_thw;
+        let k_cache = k_cache_full.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+        let v_cache = v_cache_full.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+        let x_noise = x.narrow(1, cond_thw, noise_thw).unwrap().contiguous().unwrap();
+
+        let cached_args = AttnCondArgs {
+            return_kv: false,
+            ..args.clone()
+        };
+        let out_cached = attn
+            .forward_with_kv_cache(&x_noise, grid, &(k_cache, v_cache), &cached_args)
+            .unwrap();
+
+        let out_full_noise = out_full
+            .narrow(1, cond_thw, noise_thw)
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let diff = (out_full_noise - out_cached).unwrap().abs().unwrap();
+        let max = diff
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max < 1e-4,
+            "kv-cache + mask_frame_range output drift vs full forward: {max}"
+        );
+    }
+
+    #[test]
+    fn compute_mask_range_matches_python_formula() {
+        // Python: start = ri - m - nc + nr; end = ri + m - nc + nr + 1.
+        // Valid iff start>=0 && end>start && end<=num_noisy.
+        // Case 1: ri=3, m=1, nc=2, nr=1, noisy=5 → start=1, end=4, valid.
+        assert_eq!(
+            super::compute_mask_range(1, Some(3), 2, 1, 5),
+            Some((1, 4))
+        );
+        // Case 2: ri=2, m=1, nc=2, nr=1, noisy=3 → start=0, end=3, valid (whole noise window).
+        assert_eq!(
+            super::compute_mask_range(1, Some(2), 2, 1, 3),
+            Some((0, 3))
+        );
+        // Case 3: mask_frame_range=0 → disabled regardless of indices.
+        assert_eq!(super::compute_mask_range(0, Some(3), 2, 1, 5), None);
+        // Case 4: end overshoots num_noisy → invalid.
+        assert_eq!(super::compute_mask_range(2, Some(3), 2, 1, 4), None);
+        // Case 5: ref_img_index=None → disabled.
+        assert_eq!(super::compute_mask_range(1, None, 2, 1, 5), None);
+        // Case 6: start would be negative → invalid.
+        assert_eq!(super::compute_mask_range(3, Some(2), 2, 1, 5), None);
+    }
+
+    #[test]
+    fn forward_with_cond_mask_frame_range_isolates_maskref_rows() {
+        // Configuration where the mask range partitions noise into
+        // front/maskref/back with all three non-empty:
+        //   T=7, H=W=2 → seq=28, s_per_frame=4
+        //   num_cond=2, num_ref=1, ref_img_index=3, mask=1
+        //   noise_T=5, start=1, end=4 → front=1 frame, maskref=3 frames, back=1.
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        let grid = (7usize, 2usize, 2usize);
+        let s = grid.0 * grid.1 * grid.2;
+        let x = Tensor::randn(0f32, 0.4f32, (1, s, 16), &dev).unwrap();
+        let base = AttnCondArgs {
+            num_cond_latents: 2,
+            num_ref_latents: 1,
+            ref_img_index: Some(3),
+            mask_frame_range: 0,
+            return_kv: false,
+        };
+        let masked = AttnCondArgs {
+            mask_frame_range: 1,
+            ..base.clone()
+        };
+
+        let (out_base, _) = attn.forward_with_cond(&x, grid, &base).unwrap();
+        let (out_mask, _) = attn.forward_with_cond(&x, grid, &masked).unwrap();
+
+        let s_pf = grid.1 * grid.2;
+        let ref_thw = base.num_ref_latents * s_pf;
+        let cond_thw = base.num_cond_latents * s_pf;
+        let noise_thw = s - cond_thw;
+        // start=1, end=4 → start_pos=4, end_pos=16 (within noise[0..20]).
+        let start_pos = 1 * s_pf;
+        let end_pos = 4 * s_pf;
+
+        // Ref slot: positions [0..ref_thw) — base and masked must agree
+        // (mask only changes noise attention to ref, ref→ref is unchanged).
+        let max_diff = |a: &Tensor, b: &Tensor| -> f32 {
+            let d = (a - b).unwrap().abs().unwrap();
+            d.max(0).unwrap().max(0).unwrap().max(0).unwrap().to_scalar::<f32>().unwrap()
+        };
+        let ref_a = out_base.narrow(1, 0, ref_thw).unwrap();
+        let ref_b = out_mask.narrow(1, 0, ref_thw).unwrap();
+        assert!(max_diff(&ref_a, &ref_b) < 1e-5, "ref slot must be unaffected by mask");
+
+        // Cond slot: positions [ref_thw..cond_thw) — also unchanged.
+        let cond_a = out_base.narrow(1, ref_thw, cond_thw - ref_thw).unwrap();
+        let cond_b = out_mask.narrow(1, ref_thw, cond_thw - ref_thw).unwrap();
+        assert!(max_diff(&cond_a, &cond_b) < 1e-5, "cond slot must be unaffected by mask");
+
+        // Front noise: [cond_thw..cond_thw+start_pos) — front attends to all
+        // k/v in both cases, so identical.
+        let front_a = out_base.narrow(1, cond_thw, start_pos).unwrap();
+        let front_b = out_mask.narrow(1, cond_thw, start_pos).unwrap();
+        assert!(max_diff(&front_a, &front_b) < 1e-5, "front noise unchanged");
+
+        // Back noise: [cond_thw+end_pos..) — also unchanged.
+        let back_start = cond_thw + end_pos;
+        let back_len = noise_thw - end_pos;
+        let back_a = out_base.narrow(1, back_start, back_len).unwrap();
+        let back_b = out_mask.narrow(1, back_start, back_len).unwrap();
+        assert!(max_diff(&back_a, &back_b) < 1e-5, "back noise unchanged");
+
+        // Maskref: [cond_thw+start_pos..cond_thw+end_pos) — base attends
+        // to ref; masked DOES NOT. So they must DIFFER.
+        let mask_a = out_base
+            .narrow(1, cond_thw + start_pos, end_pos - start_pos)
+            .unwrap();
+        let mask_b = out_mask
+            .narrow(1, cond_thw + start_pos, end_pos - start_pos)
+            .unwrap();
+        let diff = max_diff(&mask_a, &mask_b);
+        assert!(
+            diff > 1e-4,
+            "maskref rows should differ between mask=0 and mask=1 (got {diff})"
+        );
+    }
+
+    #[test]
     fn forward_with_cond_num_cond_1_handles_cond_then_noise() {
         // Just ensure the num_cond_latents=1 branch runs and produces a
         // correctly-shaped output. The cond portion of the output should
@@ -595,8 +875,8 @@ mod tests {
 /// Conditioning arguments for [`Attention::forward_with_cond`] and
 /// [`Attention::forward_with_kv_cache`]. Mirrors the subset of upstream
 /// `attention.py` arguments needed for the avatar-1.5 long-video path
-/// (everything except `ref_target_masks` and `mask_frame_range > 0`,
-/// which are explicit follow-ups).
+/// (everything except `ref_target_masks`, which is an explicit
+/// multitalk follow-up).
 #[derive(Debug, Clone, Default)]
 pub struct AttnCondArgs {
     /// Number of leading frames in the latent volume that are
@@ -610,6 +890,14 @@ pub struct AttnCondArgs {
     /// Temporal index assigned to the reference frame in the RoPE
     /// remapping. Required when `num_ref_latents > 0`.
     pub ref_img_index: Option<usize>,
+    /// When > 0, noise frames within
+    /// `[ref_img_index ± mask_frame_range]` (after remapping into the
+    /// noise-only temporal axis) skip attention to the reference frame
+    /// — preventing repeated actions when the noise window is temporally
+    /// close to the ref. Mirrors Python `attention.py:170-189` (non-cached)
+    /// and `:241-265` (cached). Only the `num_cond_latents > 1` branch
+    /// honors it.
+    pub mask_frame_range: usize,
     /// When true, [`Attention::forward_with_cond`] returns the cached
     /// (k, v) — taken after q/k norm but before RoPE-3D.
     pub return_kv: bool,

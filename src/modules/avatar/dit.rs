@@ -476,6 +476,7 @@ impl LongCatVideoAvatarTransformer3D {
                 num_cond_latents: args.num_cond_latents,
                 num_ref_latents: args.num_ref_latents,
                 ref_img_index: args.ref_img_index,
+                mask_frame_range: args.mask_frame_range,
                 kv_cache: kv_in,
                 return_kv: args.return_kv,
                 skip_crs_attn: args.skip_crs_attn,
@@ -524,6 +525,9 @@ pub struct DitCondArgs<'a> {
     pub num_ref_latents: usize,
     /// RoPE temporal coordinate for the reference frame.
     pub ref_img_index: Option<usize>,
+    /// Frame-range BSA close-toggle threaded to the self-attention.
+    /// See [`crate::modules::attention::AttnCondArgs::mask_frame_range`].
+    pub mask_frame_range: usize,
     /// Per-block KV-cache (populated by a prior `return_kv=true` call).
     /// When provided, the DiT input is expected to be NOISE-ONLY in the
     /// temporal axis (`T_in = T_total - num_cond_latents`).
