@@ -374,7 +374,7 @@ where
     let base = unsafe { MmapedSafetensors::multi(&shards)? };
 
     // Phase 1: INT8 dequant. Store at the final overlay dtype.
-    let int8_overrides = build_int8_overrides(&base, dtype, device)?;
+    let mut int8_overrides = build_int8_overrides(&base, dtype, device)?;
     let int8_stats = Int8DequantStats {
         modules: int8_overrides.len(),
     };
@@ -383,28 +383,31 @@ where
         int8_stats.modules
     );
 
-    // Phase 2: build LoRA overrides with a provider that checks the
-    // INT8 override map FIRST, then falls back to the mmap'd base. Any
-    // module covered by both the INT8 quant and the LoRA goes through
-    // `dequant(int8) + lora_delta`. Non-quantized LoRA-attached modules
-    // (e.g. the final-layer linear) still pick up the LoRA via the
-    // base-mmap fallback.
+    // Phase 2: build LoRA overrides with a provider that REMOVES the
+    // matching entry from `int8_overrides` (taking ownership). This
+    // keeps net resident GPU memory at one-DiT-worth — each LoRA-merged
+    // tensor replaces the int8 dequant tensor it shadows, rather than
+    // doubling up. Non-quantized LoRA-attached modules (final_layer.linear
+    // et al.) still pick up the LoRA via the base-mmap fallback. The
+    // `RefCell` is a single-thread mutability shim so the closure can
+    // mutate the map while we keep ownership of it in this scope; the
+    // closure runs sequentially inside `build_lora_overrides_from`.
     let lora = load_lora(lora_path.as_ref())
         .map_err(|e| candle_core::Error::Msg(format!("load_lora: {e}")))?;
+    let int8_cell = std::cell::RefCell::new(&mut int8_overrides);
     let (lora_overrides, lora_stats) = build_lora_overrides_from(
         &lora,
         multiplier,
         merge_dtype,
         device,
-        // Cast each merge output back to `dtype` inside the loop so the
-        // F32 accumulator is freed per iteration. Without this the 336
-        // f32 LoRA-merged tensors stack up on top of the 633 bf16 INT8
-        // dequant entries and OOM the full 17B avatar DiT on an 80 GB
-        // GPU before we even start denoising.
+        // Per-iter cast back to `dtype` so the merge intermediates are
+        // freed per iteration. With `merge_dtype == dtype` this is a noop.
         Some(dtype),
         |name| {
-            if let Some(t) = int8_overrides.get(name) {
-                return Ok(Some(t.clone()));
+            // Pop the int8 dequant if present, releasing its slot so the
+            // upcoming LoRA-merged tensor doesn't double-occupy memory.
+            if let Some(t) = int8_cell.borrow_mut().remove(name) {
+                return Ok(Some(t));
             }
             if base.get(name).is_err() {
                 return Ok(None);
@@ -412,17 +415,18 @@ where
             Ok(Some(base.load(name, device)?))
         },
     )?;
+    drop(int8_cell);
     tracing::info!(
-        "LoRA overlay (INT8 base): merged {} of {} modules ({} skipped)",
+        "LoRA overlay (INT8 base): merged {} of {} modules ({} skipped, {} int8-only modules kept)",
         lora_stats.merged,
         lora.len(),
-        lora_stats.skipped.len()
+        lora_stats.skipped.len(),
+        int8_overrides.len(),
     );
 
-    // Phase 3: union of overrides. LoRA-merged tensors win over the
-    // matching INT8 dequant entry (we already used that dequant inside
-    // the LoRA merge). lora_overrides are already at `dtype` thanks to
-    // build_lora_overrides_from's final_dtype cast.
+    // Phase 3: union. `int8_overrides` now holds only the entries LoRA
+    // did NOT consume (i.e. INT8-only modules). `lora_overrides` holds
+    // the merged entries at `dtype`. They are disjoint by construction.
     let mut final_overrides = int8_overrides;
     for (k, v) in lora_overrides {
         final_overrides.insert(k, v);
