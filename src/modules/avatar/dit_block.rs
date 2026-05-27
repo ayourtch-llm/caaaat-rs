@@ -9,16 +9,14 @@
 //!      )
 //!   5. FFN path: x ← x + gate_mlp * FFN(modulate(x))
 //!
-//! Scope cuts (text-to-video only — additive for the future):
-//!   - `kv_cache` / `return_kv`
-//!   - `num_cond_latents > 0` (video continuation, image conditioning)
-//!   - multitalk's `x_ref_attn_map` / `human_num` paths in audio_cross_attn
-//!   - `skip_crs_attn` flag — always runs both cross-attns
-//!
-//! All scope cuts share the same caller contract: pass the defaults that
-//! collapse to the text-to-video path. The Rust forward signature only
-//! takes what's actually needed for that path; adding the others later
-//! is a matter of widening the signature without restructuring the body.
+//! The text-to-video [`Self::forward`] wrapper keeps a slim signature
+//! by collapsing the optional knobs to defaults; the avatar-1.5
+//! conditioning / kv-cache / multitalk paths live in
+//! [`Self::forward_with_cond`]:
+//!   - `kv_cache` / `return_kv` (long-video KV-cache)
+//!   - `num_cond_latents > 0` (image conditioning, video continuation)
+//!   - `skip_crs_attn` (cache-populate calls)
+//!   - `token_ref_target_masks` / `human_num` (multitalk audio routing).
 
 use candle_core::{D, DType, Module, Result, Tensor};
 use candle_nn::{Linear, VarBuilder, linear};

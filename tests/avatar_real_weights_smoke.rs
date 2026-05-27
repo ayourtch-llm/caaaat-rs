@@ -216,7 +216,7 @@ fn smoke_load_all_real_weights() {
     let audio_embs = Tensor::zeros((1, 5, 5, 5, 1280), DType::F32, &device)
         .expect("zeros audio_embs");
     let audio_hidden = dit
-        .prepare_audio_hidden_states(&audio_embs, n_t)
+        .prepare_audio_hidden_states(&audio_embs, n_t, 0)
         .expect("prepare_audio_hidden_states");
     let (bt, m_audio, output_dim) = audio_hidden.dims3().expect("dims3");
     assert_eq!(bt, 1 * n_t, "expected (B*N_t,...) audio_hidden");

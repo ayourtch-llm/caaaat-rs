@@ -11,7 +11,6 @@
 //! Scope cuts (relative to upstream):
 //!   - block-sparse attention path is dropped (custom CUDA kernel)
 //!   - Ulysses context-parallel (multi-GPU) is dropped — cp_split_hw=(1,1)
-//!   - `ref_target_masks` (multitalk-mode CFG) is not threaded
 //!
 //! What landed in the avatar-1.5 parity pass:
 //!   - `num_cond_latents` branching (image-to-video + video continuation)
@@ -19,6 +18,9 @@
 //!   - `forward_with_kv_cache` for the `use_kv_cache=True` path
 //!   - `num_ref_latents` / `ref_img_index` RoPE remap (via
 //!     [`crate::modules::rope_3d::RotaryPositionalEmbedding3D::forward_with_ref`])
+//!   - `ref_target_masks` (multitalk-mode CFG) threaded through both
+//!     [`Attention::forward_with_cond_multitalk`] and
+//!     [`Attention::forward_with_kv_cache_multitalk`]
 //!
 //! Adding the remaining cuts later should be additive, not invasive.
 

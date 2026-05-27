@@ -587,6 +587,59 @@ mod tests {
     }
 
     #[test]
+    fn compute_q_normalized_pos_routes_per_token() {
+        // Build a synthetic SingleStreamAttention and feed an attn_map
+        // where token 0 has class-0 dominant and token 1 has class-1
+        // dominant. The resulting normalized_pos vector must put token 0
+        // in the rope_h1 range [0, 4] and token 1 in rope_h2 [20, 24].
+        let dev = Device::Cpu;
+        let attn = build_random_single_stream(16, 12, 2, &dev);
+        // class 0 wins token 0; class 1 wins token 1.
+        let attn_map = Tensor::from_slice(
+            &[0.9f32, 0.1, 0.1, 0.9],
+            (2, 2),
+            &dev,
+        )
+        .unwrap();
+        let pos = attn.compute_q_normalized_pos(&attn_map).unwrap();
+        let pv: Vec<f32> = pos.to_vec1().unwrap();
+        assert_eq!(pv.len(), 2);
+        // token 0 → rope_h1 = (0, 4); token 1 → rope_h2 = (20, 24).
+        assert!(
+            pv[0] >= 0.0 && pv[0] <= 4.0,
+            "token 0 should fall in rope_h1 [0,4], got {}",
+            pv[0]
+        );
+        assert!(
+            pv[1] >= 20.0 && pv[1] <= 24.0,
+            "token 1 should fall in rope_h2 [20,24], got {}",
+            pv[1]
+        );
+    }
+
+    #[test]
+    fn compute_encoder_pos_two_speaker_split() {
+        let dev = Device::Cpu;
+        let attn = build_random_single_stream(16, 12, 2, &dev);
+        // human_num=None / Some(2) → split in half.
+        let n_t = 3usize;
+        let m = 8usize;
+        let pos = attn.compute_encoder_pos(m, n_t, None, &dev).unwrap();
+        assert_eq!(pos.dims(), &[n_t * m]);
+        let v: Vec<f32> = pos.to_vec1().unwrap();
+        // human1_pos = mean(0,4) = 2.0; human2_pos = mean(20,24) = 22.0.
+        // Pattern repeats every m tokens; first m/2 → 2.0, second m/2 → 22.0.
+        for frame in 0..n_t {
+            for j in 0..m / 2 {
+                assert!((v[frame * m + j] - 2.0).abs() < 1e-6);
+            }
+            for j in m / 2..m {
+                assert!((v[frame * m + j] - 22.0).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn multitalk_with_mask_changes_output_and_returns_shape() {
         // With a non-None mask the output should differ from the
         // singletalk path (rope_1d kicks in on q and k). Shapes must remain

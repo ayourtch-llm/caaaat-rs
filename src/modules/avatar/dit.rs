@@ -171,7 +171,7 @@ impl LongCatVideoAvatarTransformer3D {
     ) -> Result<Tensor> {
         let (_, _, t_in, _, _) = hidden_states.dims5()?;
         let n_t = t_in / self.cfg.patch_size.0;
-        let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t)?;
+        let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t, 0)?;
         self.forward_with_audio_hidden_states(
             hidden_states, timestep, encoder_hidden_states, encoder_attention_mask, &audio_hidden,
         )
@@ -203,7 +203,12 @@ impl LongCatVideoAvatarTransformer3D {
         let (_, _, t_in, _, _) = hidden_states.dims5()?;
         let n_t = t_in / self.cfg.patch_size.0;
         let multitalk = args.ref_target_masks.is_some();
-        let audio_hidden = self.prepare_audio_hidden_states_with_mode(audio_embs, n_t, multitalk)?;
+        let audio_hidden = self.prepare_audio_hidden_states_with_mode(
+            audio_embs,
+            n_t,
+            multitalk,
+            args.num_ref_latents,
+        )?;
         self.forward_with_cond_and_audio(
             hidden_states,
             timestep,
@@ -222,8 +227,9 @@ impl LongCatVideoAvatarTransformer3D {
         &self,
         audio_embs: &Tensor,
         n_t: usize,
+        num_ref_latents: usize,
     ) -> Result<Tensor> {
-        self.prepare_audio_hidden_states_with_mode(audio_embs, n_t, false)
+        self.prepare_audio_hidden_states_with_mode(audio_embs, n_t, false, num_ref_latents)
     }
 
     /// Build the audio context tokens fed to each avatar block, from the
@@ -235,11 +241,25 @@ impl LongCatVideoAvatarTransformer3D {
     /// — the per-frame B-way concat that Python does at
     /// `longcat_video_dit_avatar.py:446-448`. The caller is responsible for
     /// pairing this with `human_num = B` and a latent-batch of 1.
+    ///
+    /// When `num_ref_latents > 0`, the projected audio sequence is
+    /// padded with a duplicate of its FIRST frame before the last-N_t
+    /// slice. Mirrors `longcat_video_dit_avatar.py:438-441`:
+    /// ```text
+    /// audio_start_ref = audio_hidden_states[:, [0], :, :]   # padding
+    /// audio_hidden_states = torch.cat([audio_start_ref, audio_hidden_states], dim=1)
+    /// audio_hidden_states = audio_hidden_states[:, -N_t:]
+    /// ```
+    /// The pad lets the ref-frame position (at the front of the latent
+    /// volume) carry the same audio context as the first real audio
+    /// frame; without it, the audio→latent alignment is off by one frame
+    /// for all avc segments that prepend a ref_latent.
     pub fn prepare_audio_hidden_states_with_mode(
         &self,
         audio_embs: &Tensor,
         n_t: usize,
         multitalk: bool,
+        num_ref_latents: usize,
     ) -> Result<Tensor> {
         let dims = audio_embs.dims();
         if dims.len() != 5 {
@@ -329,6 +349,17 @@ impl LongCatVideoAvatarTransformer3D {
         // Call audio_proj.
         let audio_hidden = self.audio_proj.forward(&first_frame, &latter_concat)?;
         // audio_hidden: (B, 1 + audio_n_t, context_tokens, output_dim)
+
+        // Ref-frame audio padding. Python prepends a copy of audio_hidden[0]
+        // when num_ref_latents > 0 so the ref-frame slot at the front of the
+        // latent volume can carry the same audio context as the first real
+        // frame. See `longcat_video_dit_avatar.py:438-441`.
+        let audio_hidden = if num_ref_latents > 0 {
+            let audio_start_ref = audio_hidden.narrow(1, 0, 1)?.contiguous()?;
+            Tensor::cat(&[&audio_start_ref, &audio_hidden], 1)?.contiguous()?
+        } else {
+            audio_hidden
+        };
 
         // Take last N_t frames.
         let video_length = audio_hidden.dim(1)?;
