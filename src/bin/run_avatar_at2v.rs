@@ -303,7 +303,8 @@ impl Args {
         println!("  --no-lora                Disable LoRA loading even under --use-distill");
         println!("  --lora-multiplier <F>    LoRA delta scale (default 1.0; matches Python)");
         println!("  --int8                   Load INT8-quantized DiT (point --avatar-dir at base_model_int8);");
-        println!("                           dequantizes weights on load. Mutually exclusive with LoRA paths.");
+        println!("                           dequantizes weights on load. Composes with --use-distill /");
+        println!("                           --lora-path — LoRA delta is merged on top of the dequant.");
         println!("  --num-segments <N>       Number of chained avc segments (default 1; >1 enables long-video).");
         println!("                           Total frames = num_frames + (num_segments-1)*(num_frames-num_cond_frames).");
         println!("  --num-cond-frames <K>    Overlap between segments (default 13; ignored if num_segments=1).");
