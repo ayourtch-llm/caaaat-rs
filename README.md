@@ -42,7 +42,7 @@ and audio-driven long-video continuation.
 | GPU (recommended) | CUDA-capable Linux box with **≥ 40 GB VRAM** (80 GB for INT8+LoRA composition). Tested on H100 / Grace-Hopper-class hardware. |
 | CPU | Works for unit tests and tiny shapes; full-resolution inference is impractically slow without a GPU. |
 | Apple Silicon | Metal backend builds (`--features metal`) compile, but isn't covered by the demo binary. |
-| Disk | ~30 GB for the base LongCat-Video weights + ~14 GB for the avatar checkpoint + a few hundred MB for the Whisper encoder. Plus working space for output frames. |
+| Disk | ~80 GB for the full weight set (text encoder, VAE, avatar DiT, Whisper-Large-v3, DMD LoRA). The `scripts/download-weights.sh --int8-only` mode trims this to ~65 GB by replacing the bf16 avatar DiT with its INT8-quantized variant. Plus working space for output frames. |
 | Python (only for tests) | 3.10+ via `uv` or `venv`. Needed only to (a) extract fixtures used by the parity tests and (b) cross-check things against upstream. **The demo runtime does NOT need Python.** |
 
 ## Quick start
@@ -60,21 +60,50 @@ source "$HOME/.cargo/env"
 
 ### 2. Download the model weights
 
-The demo binary expects three checkpoint trees under `tmp/`. None are bundled
-in the repo; pull them from Hugging Face:
+The demo binary expects two checkpoint trees under `tmp/`. None are bundled
+in the repo. Use the helper script:
+
+```bash
+# Default: pulls everything needed for full-precision inference (~80 GB).
+scripts/download-weights.sh
+
+# To also pull the INT8-quantized DiT (~+15 GB; composes with --use-distill):
+scripts/download-weights.sh --int8
+
+# To use ONLY the INT8 DiT and skip the full-precision base_model/ (~65 GB total):
+scripts/download-weights.sh --int8-only
+
+# To target a different directory than tmp/:
+scripts/download-weights.sh --target-dir /mnt/big-disk/weights
+```
+
+The script:
+* Checks for `git` + `git-lfs`, with install hints if either is missing.
+* Clones with `GIT_LFS_SKIP_SMUDGE=1` so the initial clone is fast, then
+  selectively fetches only the LFS files we actually read (skips Whisper's
+  flax variants and fp32 shards, the project-page `assets/`, the
+  `vocal_separator/` checkpoint, etc.). Saves ~25 GB vs a full clone.
+* Is **idempotent** — re-run anytime to update or retry a partial download.
+* Verifies the expected files materialized (catches "still an LFS pointer"
+  failures explicitly).
+
+If you'd rather pull manually, the equivalent commands are:
 
 ```bash
 mkdir -p tmp && cd tmp
-
-# Base LongCat-Video — provides the UMT5 text encoder, the WAN-style VAE,
-# and the t2v DiT (used by the at2v segment-0 model).
 git lfs install
-git clone https://huggingface.co/meituan-longcat/LongCat-Video LongCat-Video-weights
 
-# Avatar-1.5 — the audio-driven DiT, Whisper-Large-v3, and the DMD LoRA.
-git clone https://huggingface.co/meituan-longcat/LongCat-Video-Avatar-1.5
-
+GIT_LFS_SKIP_SMUDGE=1 git clone https://huggingface.co/meituan-longcat/LongCat-Video LongCat-Video-weights
+cd LongCat-Video-weights
+git lfs pull --include="tokenizer/**,text_encoder/**,vae/**"
 cd ..
+
+GIT_LFS_SKIP_SMUDGE=1 git clone https://huggingface.co/meituan-longcat/LongCat-Video-Avatar-1.5
+cd LongCat-Video-Avatar-1.5
+git lfs pull \
+  --include="base_model/**,lora/**,whisper-large-v3/model.safetensors,whisper-large-v3/*.json,whisper-large-v3/*.txt" \
+  --exclude="assets/**,vocal_separator/**,whisper-large-v3/flax_model.msgpack,whisper-large-v3/model.fp32-*.safetensors"
+cd ../..
 ```
 
 After the downloads finish you should have:
@@ -82,15 +111,15 @@ After the downloads finish you should have:
 ```
 tmp/LongCat-Video-weights/
 ├── tokenizer/tokenizer.json
-├── text_encoder/model-0000{1..5}-of-00005.safetensors  (UMT5-xxl)
-├── vae/diffusion_pytorch_model.safetensors
+├── text_encoder/model-0000{1..5}-of-00005.safetensors  (UMT5-xxl, ~22 GB)
+├── vae/diffusion_pytorch_model.safetensors             (~485 MB)
 └── ...
 
 tmp/LongCat-Video-Avatar-1.5/
-├── base_model/         (~14 GB across 6 sharded safetensors — avatar DiT)
-├── base_model_int8/    (~3.5 GB — same weights INT8-quantized)
-├── lora/dmd_lora.safetensors
-└── whisper-large-v3/model.safetensors
+├── base_model/        diffusion_pytorch_model-0000{1..6}-of-00006.safetensors  (~30 GB bf16)
+├── base_model_int8/   quantized_model-0000{1..4}-of-00004.safetensors          (~15 GB; --int8 only)
+├── lora/dmd_lora.safetensors                                                   (~2.4 GB)
+└── whisper-large-v3/model.safetensors                                          (~3 GB)
 ```
 
 You can override any of these paths via CLI flags
