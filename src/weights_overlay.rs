@@ -204,6 +204,7 @@ fn build_overrides(
         multiplier,
         merge_dtype,
         merge_device,
+        None,
         |name| {
             if base.get(name).is_err() {
                 Ok(None)
@@ -221,11 +222,19 @@ fn build_overrides(
 /// module is absent (added to `skipped`), or `Err(_)` on a real I/O
 /// failure. This abstraction lets us compose LoRA on top of either a
 /// plain mmap'd safetensors checkpoint or an INT8-dequantized base.
+///
+/// `final_dtype` controls the dtype stored in the returned overrides
+/// map. When `Some(d)`, each merged tensor is cast to `d` immediately
+/// after the merge so the f32 intermediate is freed inside the loop —
+/// critical for the INT8+LoRA path where 336 f32 accumulators would
+/// blow the GPU budget on a full DiT. When `None`, the merge output is
+/// kept at `merge_dtype` (preserves legacy behavior).
 fn build_lora_overrides_from<F>(
     lora: &HashMap<String, LoraEntry>,
     multiplier: f32,
     merge_dtype: DType,
     merge_device: &Device,
+    final_dtype: Option<DType>,
     mut load_base_weight: F,
 ) -> Result<(HashMap<String, Tensor>, LoraOverlayStats)>
 where
@@ -256,6 +265,10 @@ where
             )));
         }
         let merged = (base_w + delta)?;
+        let merged = match final_dtype {
+            Some(d) if d != merge_dtype => merged.to_dtype(d)?,
+            _ => merged,
+        };
         overrides.insert(weight_key, merged);
     }
     let merged = overrides.len();
@@ -383,6 +396,12 @@ where
         multiplier,
         merge_dtype,
         device,
+        // Cast each merge output back to `dtype` inside the loop so the
+        // F32 accumulator is freed per iteration. Without this the 336
+        // f32 LoRA-merged tensors stack up on top of the 633 bf16 INT8
+        // dequant entries and OOM the full 17B avatar DiT on an 80 GB
+        // GPU before we even start denoising.
+        Some(dtype),
         |name| {
             if let Some(t) = int8_overrides.get(name) {
                 return Ok(Some(t.clone()));
@@ -402,7 +421,8 @@ where
 
     // Phase 3: union of overrides. LoRA-merged tensors win over the
     // matching INT8 dequant entry (we already used that dequant inside
-    // the LoRA merge).
+    // the LoRA merge). lora_overrides are already at `dtype` thanks to
+    // build_lora_overrides_from's final_dtype cast.
     let mut final_overrides = int8_overrides;
     for (k, v) in lora_overrides {
         final_overrides.insert(k, v);
@@ -750,6 +770,7 @@ mod tests {
             1.0,
             DType::F32,
             &dev,
+            None,
             |name| {
                 if let Some(t) = int8_overrides.get(name) {
                     return Ok(Some(t.clone()));
