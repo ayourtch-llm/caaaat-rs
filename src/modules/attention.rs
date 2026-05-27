@@ -64,10 +64,11 @@ impl Attention {
 
     /// `x`: `(B, N, dim)` with `N == T*H*W` (the latent grid flattened).
     pub fn forward(&self, x: &Tensor, grid_size: (usize, usize, usize)) -> Result<Tensor> {
-        let (out, _kv) = self.forward_with_cond_impl(
+        let (out, _kv, _x_ref) = self.forward_with_cond_impl(
             x,
             grid_size,
             &AttnCondArgs::default(),
+            None,
         )?;
         Ok(out)
     }
@@ -101,7 +102,29 @@ impl Attention {
         grid_size: (usize, usize, usize),
         args: &AttnCondArgs,
     ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
-        self.forward_with_cond_impl(x, grid_size, args)
+        let (out, kv, _x_ref) = self.forward_with_cond_impl(x, grid_size, args, None)?;
+        Ok((out, kv))
+    }
+
+    /// Multitalk-mode variant of [`Self::forward_with_cond`].
+    ///
+    /// When `ref_target_masks` is `Some`, also returns the per-class
+    /// `x_ref_attn_map: (B*class_num, S_noise)` computed from the post-RoPE
+    /// q (noise rows) and k (full). Mirrors `attention.py:206-214`. When
+    /// `None`, this is equivalent to [`Self::forward_with_cond`] but with
+    /// the wider return tuple.
+    ///
+    /// Requires `args.num_cond_latents > 0`: per upstream
+    /// `attention.py:208`, "multitalk only supports image to video or
+    /// video continuation".
+    pub fn forward_with_cond_multitalk(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        args: &AttnCondArgs,
+        ref_target_masks: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>, Option<Tensor>)> {
+        self.forward_with_cond_impl(x, grid_size, args, ref_target_masks)
     }
 
     fn forward_with_cond_impl(
@@ -109,7 +132,8 @@ impl Attention {
         x: &Tensor,
         grid_size: (usize, usize, usize),
         args: &AttnCondArgs,
-    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
+        ref_target_masks: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>, Option<Tensor>)> {
         let (b, n, c) = x.dims3()?;
         if c != self.dim {
             candle_core::bail!("x last dim {c} does not match attn dim {}", self.dim);
@@ -274,7 +298,33 @@ impl Attention {
         // needs contiguous backing storage.
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n, c))?;
         let out = self.proj.forward(&out)?;
-        Ok((out, kv_cache))
+
+        // Multitalk: compute x_ref_attn_map from the post-rope q/k.
+        // Mirrors `attention.py:206-214`. The ref is the FIRST frame, so
+        // the per-frame token count is N/T. The noise rows of q are the
+        // suffix after num_cond_latents frames.
+        let x_ref_attn_map = if let Some(masks) = ref_target_masks {
+            if args.num_cond_latents == 0 {
+                candle_core::bail!(
+                    "ref_target_masks (multitalk) requires num_cond_latents > 0"
+                );
+            }
+            let s_per_frame = n / t;
+            let cond_thw = args.num_cond_latents * s_per_frame;
+            let noise_thw = n - cond_thw;
+            if noise_thw == 0 {
+                candle_core::bail!(
+                    "ref_target_masks (multitalk) requires noise frames"
+                );
+            }
+            // noise_q: (B, H, noise_thw, D); k: full (B, H, N, D).
+            let noise_q = q.narrow(2, cond_thw, noise_thw)?.contiguous()?;
+            Some(get_attn_map_with_target(&noise_q, &k, s_per_frame, masks)?)
+        } else {
+            None
+        };
+
+        Ok((out, kv_cache, x_ref_attn_map))
     }
 
     /// `forward_with_kv_cache` — mirrors
@@ -303,6 +353,32 @@ impl Attention {
         kv_cache: &(Tensor, Tensor),
         args: &AttnCondArgs,
     ) -> Result<Tensor> {
+        let (out, _x_ref) = self.forward_with_kv_cache_impl(x, grid_size, kv_cache, args, None)?;
+        Ok(out)
+    }
+
+    /// Multitalk-mode variant of [`Self::forward_with_kv_cache`].
+    /// Returns `(out, x_ref_attn_map)` where the second element is `Some`
+    /// only when `ref_target_masks` is provided.
+    pub fn forward_with_kv_cache_multitalk(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        kv_cache: &(Tensor, Tensor),
+        args: &AttnCondArgs,
+        ref_target_masks: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        self.forward_with_kv_cache_impl(x, grid_size, kv_cache, args, ref_target_masks)
+    }
+
+    fn forward_with_kv_cache_impl(
+        &self,
+        x: &Tensor,
+        grid_size: (usize, usize, usize),
+        kv_cache: &(Tensor, Tensor),
+        args: &AttnCondArgs,
+        ref_target_masks: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let (b, n_noise, c) = x.dims3()?;
         if c != self.dim {
             candle_core::bail!("x last dim {c} does not match attn dim {}", self.dim);
@@ -319,7 +395,6 @@ impl Attention {
         if args.num_cond_latents == 0 {
             candle_core::bail!("forward_with_kv_cache requires num_cond_latents > 0");
         }
-        // (multitalk's ref_target_masks is still not threaded — args has no field for it.)
 
         // 1. qkv projection from x only.
         let qkv = self.qkv.forward(x)?;
@@ -440,8 +515,120 @@ impl Attention {
             scaled_dot_product_attention(&q_rot, &k_full_rot, &v_full, self.head_dim)?
         };
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, n_noise, c))?;
-        self.proj.forward(&out)
+        let out = self.proj.forward(&out)?;
+
+        // Multitalk: compute x_ref_attn_map from the post-rope q (noise rows
+        // only — q_rot is already noise-only here) and k_full_rot (full).
+        // Mirrors `attention.py:272-276` (cached path).
+        let x_ref_attn_map = if let Some(masks) = ref_target_masks {
+            Some(get_attn_map_with_target(&q_rot, &k_full_rot, s_per_frame, masks)?)
+        } else {
+            None
+        };
+
+        Ok((out, x_ref_attn_map))
     }
+}
+
+/// Multitalk-mode cross-reference attention map.
+///
+/// Port of `tmp/LongCat-Video/longcat_video/audio_process/torch_utils.py:70`
+/// (`get_attn_map_with_target`) plus its helper
+/// `calculate_x_ref_attn_map` (line 33). Used by the avatar self-attention
+/// path when a per-human `token_ref_target_masks` tensor is supplied.
+///
+/// Inputs (post-RoPE, dtype = caller's `x` dtype):
+/// - `noise_q`: `(B, H, S_noise, D)` — query rows for the noise frames.
+/// - `key`:     `(B, H, S_full,  D)` — full key sequence with the ref-frame
+///   tokens occupying the leading `s_per_frame` positions.
+/// - `s_per_frame`: tokens per latent frame (`N_h * N_w`).
+/// - `ref_target_masks`: `(class_num, s_per_frame)` — binary {0,1} per-human
+///   masks already flattened from `(class_num, N_h, N_w)`. The avatar DiT
+///   prepares them via nearest-neighbor interpolation and `> 0` thresholding;
+///   see `tmp/LongCat-Video/longcat_video/modules/avatar/longcat_video_dit_avatar.py:455-461`.
+///
+/// Output: `(B * class_num, S_noise)` in `noise_q`'s dtype.
+///
+/// The Python `split_num=2` parameter chunks heads to reduce peak memory;
+/// the final result is the mean of per-head attention maps regardless of
+/// partition. This port runs a single dense pass — numerically equivalent
+/// for `num_heads % split_num == 0`, which is the only case Python supports.
+pub fn get_attn_map_with_target(
+    noise_q: &Tensor,
+    key: &Tensor,
+    s_per_frame: usize,
+    ref_target_masks: &Tensor,
+) -> Result<Tensor> {
+    let (b_q, h_q, _s_noise, d_q) = noise_q.dims4()?;
+    let (b_k, h_k, s_full, d_k) = key.dims4()?;
+    if b_q != b_k || h_q != h_k || d_q != d_k {
+        candle_core::bail!(
+            "get_attn_map_with_target: noise_q dims {:?} / key dims {:?} mismatch",
+            noise_q.dims(),
+            key.dims()
+        );
+    }
+    if s_per_frame == 0 || s_per_frame > s_full {
+        candle_core::bail!(
+            "get_attn_map_with_target: invalid s_per_frame={s_per_frame} vs S_full={s_full}"
+        );
+    }
+    let mask_dims = ref_target_masks.dims();
+    if mask_dims.len() != 2 || mask_dims[1] != s_per_frame {
+        candle_core::bail!(
+            "get_attn_map_with_target: masks shape {:?} != (class_num, {s_per_frame})",
+            mask_dims
+        );
+    }
+    let class_num = mask_dims[0];
+    if class_num == 0 {
+        candle_core::bail!("get_attn_map_with_target: class_num must be > 0");
+    }
+
+    let out_dtype = noise_q.dtype();
+    let scale = 1.0 / (d_q as f64).sqrt();
+
+    // ref_k = key[:, :, :s_per_frame, :] — first frame's keys.
+    let ref_k = key.narrow(2, 0, s_per_frame)?.contiguous()?;
+
+    // Upcast to F32 for the attention math (matches the project's SDPA).
+    let q_f32 = (noise_q.to_dtype(DType::F32)? * scale)?;
+    let k_f32 = ref_k.to_dtype(DType::F32)?;
+
+    // attn = q @ k.T → (B, H, S_noise, s_per_frame)
+    let k_t = k_f32.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+    let attn = q_f32.matmul(&k_t)?;
+    // Softmax over the S_per_frame axis.
+    let probs = candle_nn::ops::softmax_last_dim(&attn)?; // (B, H, S_noise, s_per_frame)
+
+    let masks_f32 = ref_target_masks.to_dtype(DType::F32)?;
+
+    let mut per_class: Vec<Tensor> = Vec::with_capacity(class_num);
+    for c in 0..class_num {
+        // mask: pick row c → (S_per_frame,) → (1,1,1,S_per_frame) for broadcast.
+        let m = masks_f32
+            .narrow(0, c, 1)?
+            .squeeze(0)?
+            .unsqueeze(0)?
+            .unsqueeze(0)?
+            .unsqueeze(0)?;
+        let mask_sum = m.sum_all()?.to_scalar::<f32>()?;
+        if mask_sum == 0.0 {
+            candle_core::bail!(
+                "get_attn_map_with_target: class {c} has an all-zero mask"
+            );
+        }
+        // Weighted probabilities, sum over S_per_frame → (B, H, S_noise),
+        // normalize by the mask's nonzero count, then mean over heads.
+        let weighted = probs.broadcast_mul(&m)?;
+        let summed = weighted.sum(D::Minus1)?; // (B, H, S_noise)
+        let normalized = (summed / mask_sum as f64)?;
+        // (B, H, S_n) → permute(0, 2, 1) → (B, S_n, H) → mean over heads.
+        let per_b = normalized.permute([0, 2, 1])?.mean(D::Minus1)?; // (B, S_n)
+        per_class.push(per_b);
+    }
+    let refs: Vec<&Tensor> = per_class.iter().collect();
+    Tensor::cat(&refs, 0)?.to_dtype(out_dtype)
 }
 
 /// Compute the noise-frame range `[start, end)` that should attend only to
@@ -869,6 +1056,146 @@ mod tests {
             max < 1e-4,
             "cond output should not depend on noise — max diff {max}"
         );
+    }
+
+    #[test]
+    fn get_attn_map_with_target_basic_shapes_and_math() {
+        // Synthetic, hand-checkable case:
+        //   B=1, H=2, S_full=8, S_noise=4, D=4, s_per_frame=4 (so S_full = 2 frames).
+        //   class_num=2 with disjoint masks of width 2 each (sum=2).
+        // The function should return shape (B*class_num=2, S_noise=4) in F32.
+        let dev = Device::Cpu;
+        let noise_q = Tensor::randn(0f32, 0.3f32, (1, 2, 4, 4), &dev).unwrap();
+        let key = Tensor::randn(0f32, 0.3f32, (1, 2, 8, 4), &dev).unwrap();
+        // mask 0: tokens [0, 1]; mask 1: tokens [2, 3]
+        let masks = Tensor::from_slice(
+            &[1f32, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            (2, 4),
+            &dev,
+        )
+        .unwrap();
+
+        let out = super::get_attn_map_with_target(&noise_q, &key, 4, &masks).unwrap();
+        assert_eq!(out.dims(), &[2, 4]);
+
+        // The two masks together cover all 4 tokens with disjoint support.
+        // For each query row, softmax produces a probability distribution
+        // that sums to 1 over the 4 ref-frame tokens. Mask 0 picks rows
+        // {0,1} (with sum-norm /2); mask 1 picks {2,3} (with sum-norm /2).
+        // So mask0_avg + mask1_avg = (p0+p1)/2 + (p2+p3)/2 = (sum p)/2 = 0.5
+        // averaged over heads. Compute that across the noise rows and check.
+        let row0 = out.narrow(0, 0, 1).unwrap().squeeze(0).unwrap();
+        let row1 = out.narrow(0, 1, 1).unwrap().squeeze(0).unwrap();
+        let summed = ((&row0 + &row1).unwrap()).to_vec1::<f32>().unwrap();
+        for (i, v) in summed.iter().enumerate() {
+            assert!(
+                (v - 0.5).abs() < 1e-5,
+                "row {i}: mask0+mask1 should equal 0.5, got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_with_cond_multitalk_returns_attn_map_with_correct_shape() {
+        // The avatar Attention layer with num_cond_latents=2, masks of width
+        // s_per_frame, two classes → x_ref_attn_map has shape
+        // (B*class_num, noise_thw).
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        let grid = (4usize, 2usize, 2usize); // T=4, H=W=2 → s_per_frame=4, N=16
+        let s_per_frame = grid.1 * grid.2;
+        let s = grid.0 * s_per_frame;
+        let x = Tensor::randn(0f32, 0.3f32, (1, s, 16), &dev).unwrap();
+        let args = AttnCondArgs {
+            num_cond_latents: 2,
+            num_ref_latents: 1,
+            ref_img_index: Some(0),
+            mask_frame_range: 0,
+            return_kv: false,
+        };
+        // Two classes, each covering half the ref-frame tokens.
+        let masks = Tensor::from_slice(
+            &[1.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            (2, s_per_frame),
+            &dev,
+        )
+        .unwrap();
+        let (out, _kv, attn_map) = attn
+            .forward_with_cond_multitalk(&x, grid, &args, Some(&masks))
+            .unwrap();
+        assert_eq!(out.dims(), &[1, s, 16]);
+        let map = attn_map.expect("multitalk map");
+        let noise_thw = s - args.num_cond_latents * s_per_frame;
+        assert_eq!(map.dims(), &[2, noise_thw]);
+    }
+
+    #[test]
+    fn forward_with_kv_cache_multitalk_attn_map_matches_full_path() {
+        // The multitalk x_ref_attn_map computed from the cached path
+        // (noise-only forward + cached cond K/V) must match the one from
+        // the full forward_with_cond_multitalk. Both compute it from the
+        // post-rope q[:, noise_rows] and the full k.
+        let dev = Device::Cpu;
+        let attn = build_random_attention(16, 2, &dev);
+        let grid = (4usize, 2usize, 2usize);
+        let s_per_frame = grid.1 * grid.2;
+        let s = grid.0 * s_per_frame;
+        let x = Tensor::randn(0f32, 0.3f32, (1, s, 16), &dev).unwrap();
+        let args = AttnCondArgs {
+            num_cond_latents: 1,
+            num_ref_latents: 0,
+            ref_img_index: None,
+            mask_frame_range: 0,
+            return_kv: true,
+        };
+        let masks = Tensor::from_slice(
+            &[1.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+            (2, s_per_frame),
+            &dev,
+        )
+        .unwrap();
+        // Full forward — capture cache + attn map.
+        let (_, kv, attn_map_full) = attn
+            .forward_with_cond_multitalk(&x, grid, &args, Some(&masks))
+            .unwrap();
+        let (k_full_cache, v_full_cache) = kv.expect("kv cache");
+        let cond_thw = args.num_cond_latents * s_per_frame;
+        let k_cache = k_full_cache.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+        let v_cache = v_full_cache.narrow(2, 0, cond_thw).unwrap().contiguous().unwrap();
+        let x_noise = x.narrow(1, cond_thw, s - cond_thw).unwrap().contiguous().unwrap();
+
+        let cached_args = AttnCondArgs {
+            return_kv: false,
+            ..args
+        };
+        let (_, attn_map_cached) = attn
+            .forward_with_kv_cache_multitalk(
+                &x_noise,
+                grid,
+                &(k_cache, v_cache),
+                &cached_args,
+                Some(&masks),
+            )
+            .unwrap();
+
+        let a = attn_map_full.expect("full path attn map");
+        let b = attn_map_cached.expect("cached path attn map");
+        let diff = (a - b).unwrap().abs().unwrap();
+        let max = diff.max(0).unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+        assert!(
+            max < 1e-4,
+            "multitalk attn map mismatch between full and cached paths: {max}"
+        );
+    }
+
+    #[test]
+    fn get_attn_map_with_target_zero_mask_errors() {
+        let dev = Device::Cpu;
+        let noise_q = Tensor::randn(0f32, 0.3f32, (1, 2, 4, 4), &dev).unwrap();
+        let key = Tensor::randn(0f32, 0.3f32, (1, 2, 8, 4), &dev).unwrap();
+        let masks = Tensor::zeros((1, 4), DType::F32, &dev).unwrap();
+        let err = super::get_attn_map_with_target(&noise_q, &key, 4, &masks);
+        assert!(err.is_err());
     }
 }
 
