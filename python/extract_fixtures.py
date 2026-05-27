@@ -2057,6 +2057,103 @@ def extract_avatar_single_stream_attn():
         )
 
 
+def extract_get_attn_map_with_target():
+    """Multitalk-mode `get_attn_map_with_target` parity. The real Python
+    function lives in `audio_process/torch_utils.py` which is stubbed at
+    module-load time for aarch64 compatibility. We inline a clean copy of
+    its math here (drop `@torch.compile` to keep extraction deterministic
+    on first-call) and dump (inputs, output) pairs the Rust port asserts
+    `allclose` against."""
+
+    print("[get_attn_map_with_target]")
+
+    def calculate_x_ref_attn_map(noise_q, ref_k, ref_target_masks):
+        # Inline of `audio_process/torch_utils.py:33`. No attn_bias / no
+        # torch.cuda calls (the project's torch_gc() between iterations is
+        # a memory hint, not math).
+        ref_k = ref_k.to(noise_q.dtype).to(noise_q.device)
+        scale = 1.0 / noise_q.shape[-1] ** 0.5
+        noise_q = noise_q * scale
+        noise_q = noise_q.transpose(1, 2)
+        ref_k = ref_k.transpose(1, 2)
+        attn = noise_q @ ref_k.transpose(-2, -1)
+        x_ref_attn_map_source = attn.softmax(-1)
+
+        x_ref_attn_maps = []
+        ref_target_masks = ref_target_masks.to(noise_q.dtype)
+        x_ref_attn_map_source = x_ref_attn_map_source.to(noise_q.dtype)
+        for ref_target_mask in ref_target_masks:
+            ref_target_mask = ref_target_mask[None, None, None, ...]
+            x_ref_attn_map = x_ref_attn_map_source.clone()
+            x_ref_attn_map = x_ref_attn_map * ref_target_mask
+            x_ref_attn_map = x_ref_attn_map.sum(-1) / ref_target_mask.sum()
+            x_ref_attn_map = x_ref_attn_map.permute(0, 2, 1)
+            x_ref_attn_map = x_ref_attn_map.mean(-1)
+            x_ref_attn_maps.append(x_ref_attn_map)
+        return torch.concat(x_ref_attn_maps, dim=0)
+
+    def get_attn_map_with_target(noise_q, key, shape, ref_target_masks, split_num=2):
+        # Inline of `audio_process/torch_utils.py:70` (cp_split_hw=[1,1]
+        # branch only — multi-GPU CP is out of scope for the Rust port).
+        N_t, N_h, N_w = shape
+        x_seqlens = N_h * N_w
+        ref_k = key[:, :x_seqlens]
+        noise_q = noise_q.contiguous()
+        _, seq_lens, heads, _ = noise_q.shape
+        class_num, _ = ref_target_masks.shape
+        x_ref_attn_maps = torch.zeros(
+            class_num, seq_lens, device=noise_q.device, dtype=noise_q.dtype
+        )
+        split_chunk = heads // split_num
+        for i in range(split_num):
+            per = calculate_x_ref_attn_map(
+                noise_q[:, :, i * split_chunk:(i + 1) * split_chunk, :],
+                ref_k[:, :, i * split_chunk:(i + 1) * split_chunk, :],
+                ref_target_masks,
+            )
+            x_ref_attn_maps += per
+        return x_ref_attn_maps / split_num
+
+    cases = [
+        # (B, num_heads, S_noise, head_dim, N_t, N_h, N_w, class_num)
+        # mainstream case: 2 humans, small dims.
+        (1, 4, 6, 8, 3, 2, 2, 2),
+        # singleton batch, 8 heads (split into 2 chunks of 4).
+        (1, 8, 12, 16, 4, 3, 3, 2),
+        # 3-class case (one mask per human + a background class).
+        (1, 4, 8, 8, 3, 2, 4, 3),
+    ]
+    for b, h, s_noise, d, n_t, n_h, n_w, class_num in cases:
+        _set_seed(b * 10000 + h * 1000 + s_noise * 100 + d * 10 + class_num)
+        s_per_frame = n_h * n_w
+        s_full = n_t * s_per_frame
+        # Inputs: noise_q in (B, S_noise, H, D); key in (B, S_full, H, D).
+        # Both are POST-RoPE in the avatar attention call site; for fixture
+        # parity the math is agnostic to RoPE — we just need matching
+        # tensors on both sides.
+        noise_q = torch.randn(b, s_noise, h, d, dtype=torch.float32)
+        key = torch.randn(b, s_full, h, d, dtype=torch.float32)
+        # Masks: binary {0, 1} of shape (class_num, s_per_frame). Make at
+        # least one nonzero entry per class so the mask-sum normalization
+        # doesn't divide by zero.
+        masks = (torch.rand(class_num, s_per_frame) > 0.4).to(torch.float32)
+        for c in range(class_num):
+            if masks[c].sum() == 0:
+                masks[c, 0] = 1.0
+        out = get_attn_map_with_target(noise_q, key, (n_t, n_h, n_w), masks)
+        _save(
+            f"get_attn_map_with_target/b{b}_h{h}_sn{s_noise}_d{d}_t{n_t}_y{n_h}_x{n_w}_c{class_num}",
+            {
+                "in_noise_q": noise_q,
+                "in_key": key,
+                "in_masks": masks,
+                "out_y": out.float(),
+                "meta_s_per_frame": _i64(s_per_frame),
+                "meta_class_num": _i64(class_num),
+            },
+        )
+
+
 def extract_avatar_rope_1d():
     from longcat_video.modules.avatar.rope_3d import RotaryPositionalEmbedding1D
 
@@ -3136,6 +3233,7 @@ LAYERS = {
     "vae_pipeline": extract_vae_encoder_decoder,
     "autoencoder": extract_autoencoder,
     "avatar_rope_1d": extract_avatar_rope_1d,
+    "get_attn_map_with_target": extract_get_attn_map_with_target,
     "avatar_attention": extract_avatar_attention,
     "avatar_audio_proj": extract_avatar_audio_proj,
     "avatar_single_stream_attn": extract_avatar_single_stream_attn,
