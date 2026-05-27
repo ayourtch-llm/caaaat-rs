@@ -553,8 +553,12 @@ impl Attention {
 ///
 /// The Python `split_num=2` parameter chunks heads to reduce peak memory;
 /// the final result is the mean of per-head attention maps regardless of
-/// partition. This port runs a single dense pass — numerically equivalent
-/// for `num_heads % split_num == 0`, which is the only case Python supports.
+/// partition. This port runs a single dense pass — algebraically equivalent
+/// to Python's path when `num_heads % split_num == 0`. Upstream Python
+/// doesn't actually assert divisibility; with a non-divisible head count
+/// Python would silently drop the remainder heads. The shipped avatar
+/// configs all use head counts divisible by 2, so the assumption holds in
+/// practice.
 pub fn get_attn_map_with_target(
     noise_q: &Tensor,
     key: &Tensor,

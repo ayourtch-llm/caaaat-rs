@@ -1,8 +1,9 @@
 //! Fixture-driven parity test for the multitalk-mode
 //! `get_attn_map_with_target` helper. The Rust port collapses Python's
 //! `split_num=2` head chunking into a single dense pass; this test
-//! pins that those are numerically equivalent for the standard
-//! `num_heads % split_num == 0` configurations.
+//! pins that those are algebraically equivalent for the standard
+//! `num_heads % split_num == 0` configurations the shipped avatar
+//! checkpoint uses (4, 8, 32 heads — all divisible by 2).
 
 mod common;
 
