@@ -38,7 +38,7 @@ use caaaat_rs::modules::whisper::{
 use caaaat_rs::audio_preprocess::loudness_norm;
 use caaaat_rs::pipeline::audio_to_video::{
     generate_at2v_with_embeds, generate_at2v_with_embeds_and_latents,
-    generate_avc_with_embeds_full,
+    generate_avc_with_embeds_full_multitalk,
 };
 use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt, frames_to_cond_video};
 use caaaat_rs::text_processing::Umt5Tokenizer;
@@ -77,6 +77,10 @@ struct Args {
     num_segments: usize,
     num_cond_frames: usize,
     use_kv_cache: bool,
+    /// Path to a safetensors file containing a `(human_num, H, W)` F32
+    /// tensor named `ref_target_masks`. When set, switches the avc
+    /// segments to multitalk-mode CFG (three DiT calls per step).
+    ref_target_masks: Option<PathBuf>,
 }
 
 impl Args {
@@ -107,6 +111,7 @@ impl Args {
         let mut num_cond_frames: usize = 13;
         // Upstream default is `use_kv_cache=True` for generate_avc.
         let mut use_kv_cache = true;
+        let mut ref_target_masks: Option<PathBuf> = None;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -190,6 +195,9 @@ impl Args {
                 }
                 "--use-kv-cache" => use_kv_cache = true,
                 "--no-kv-cache" => use_kv_cache = false,
+                "--ref-target-masks" => {
+                    ref_target_masks = iter.next().map(PathBuf::from);
+                }
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -275,6 +283,7 @@ impl Args {
             num_segments,
             num_cond_frames,
             use_kv_cache,
+            ref_target_masks,
         })
     }
 
@@ -310,6 +319,11 @@ impl Args {
         println!("  --num-cond-frames <K>    Overlap between segments (default 13; ignored if num_segments=1).");
         println!("  --use-kv-cache           Use KV-cache fast path for avc segments (default; upstream default).");
         println!("  --no-kv-cache            Disable KV-cache, recompute cond K/V at every step (slower).");
+        println!("  --ref-target-masks <FILE> Safetensors file holding a (human_num, H, W) F32 tensor under");
+        println!("                           the key 'ref_target_masks'. Enables multitalk-mode CFG on the");
+        println!("                           avc segments (three DiT calls per step + per-speaker audio");
+        println!("                           routing). Requires the wav to encode all speakers; the CLI");
+        println!("                           tiles the single audio_emb across human_num.");
         println!("  --max-sequence-length N  UMT5 max tokens (default: 512)");
         println!("  --skip-loudness-norm     Skip BS.1770 loudness normalization");
         println!("  --weights-dir <DIR>      LongCat-Video weights dir (default: tmp/LongCat-Video-weights)");
@@ -591,10 +605,44 @@ fn main() -> Result<()> {
     .context("encode_prompt")?;
     info!("prompt encoded in {:.1}s", t.elapsed().as_secs_f64());
 
+    // ---- 7.5. (optional) Load ref_target_masks for multitalk mode ----
+    //
+    // The masks tensor lives in a safetensors file under the key
+    // `ref_target_masks`. We resize it to the latent grid inside the DiT
+    // (longcat_video_dit_avatar.py:455-461 mirror), so the source resolution
+    // here can be anything — typical setups use the same (H, W) as the
+    // video output to keep mask geometry crisp.
+    let ref_target_masks_t: Option<candle_core::Tensor> = if let Some(p) = &args.ref_target_masks {
+        let tensors = candle_core::safetensors::load(p, &device)
+            .with_context(|| format!("load ref_target_masks safetensors {}", p.display()))?;
+        let t = tensors
+            .get("ref_target_masks")
+            .ok_or_else(|| anyhow!("safetensors file {} has no 'ref_target_masks' key", p.display()))?
+            .clone()
+            .to_dtype(DType::F32)
+            .context("ref_target_masks to F32")?;
+        let dims = t.dims();
+        if dims.len() != 3 {
+            bail!(
+                "ref_target_masks must be rank-3 (human_num, H, W); got {:?}",
+                dims
+            );
+        }
+        info!(
+            "ref_target_masks loaded from {} with shape {:?}",
+            p.display(),
+            dims
+        );
+        Some(t)
+    } else {
+        None
+    };
+    let human_num: Option<usize> = ref_target_masks_t.as_ref().map(|m| m.dims()[0]);
+
     // ---- 8. Run at2v (segment 0) + chained avc (segments 1..N) ----
     info!(
         "running at2v: {}x{} x {} frames x {} steps (text_cfg={:.1}, audio_cfg={:.1}, \
-         enhance_hf={}, num_segments={})",
+         enhance_hf={}, num_segments={}, multitalk={})",
         args.height,
         args.width,
         args.num_frames,
@@ -603,7 +651,16 @@ fn main() -> Result<()> {
         args.audio_cfg,
         args.enhance_hf,
         args.num_segments,
+        ref_target_masks_t.is_some(),
     );
+
+    if ref_target_masks_t.is_some() && args.num_segments < 2 {
+        warn!(
+            "--ref-target-masks was provided but num_segments=1; segment 0 is at2v which doesn't \
+             use multitalk. The mask will not take effect. Use --num-segments >=2 to exercise the \
+             multitalk avc path."
+        );
+    }
     let t = Instant::now();
     let mut scheduler =
         FlowMatchEulerDiscreteScheduler::new(7.0, 1000, &device).context("scheduler")?;
@@ -714,10 +771,24 @@ fn main() -> Result<()> {
             .context("frames_to_cond_video")?
             .to_dtype(dtype)?;
 
+        // For multitalk we tile the single-speaker `seg_audio` across
+        // `human_num` so each "human" sees the same audio. A real
+        // multi-speaker setup would source distinct per-speaker waveforms;
+        // this is enough to exercise the three-call CFG end-to-end.
+        let seg_audio_multitalk = if let Some(hn) = human_num {
+            seg_audio
+                .broadcast_as(&[hn, seg_audio.dim(1)?, seg_audio.dim(2)?,
+                                seg_audio.dim(3)?, seg_audio.dim(4)?][..])
+                .with_context(|| format!("broadcast seg_audio to human_num={hn}"))?
+                .contiguous()?
+        } else {
+            seg_audio.clone()
+        };
+
         // ref_latent: segment 0's first denoised latent frame, anchored
         // at ref_img_index=10 in the RoPE temporal axis. Mirrors
         // upstream run_demo_avatar_single_audio_to_video.py:301,333.
-        let seg_video = generate_avc_with_embeds_full(
+        let seg_video = generate_avc_with_embeds_full_multitalk(
             &dit,
             &vae,
             &mut scheduler,
@@ -728,7 +799,7 @@ fn main() -> Result<()> {
             neg_embeds,
             pos_mask,
             neg_mask,
-            &seg_audio,
+            &seg_audio_multitalk,
             args.height,
             args.width,
             args.num_frames,
@@ -744,8 +815,10 @@ fn main() -> Result<()> {
             None,
             dtype,
             dtype,
+            ref_target_masks_t.as_ref(),
+            human_num,
         )
-        .with_context(|| format!("generate_avc_with_embeds_full (segment {seg_idx})"))?;
+        .with_context(|| format!("generate_avc_with_embeds_full_multitalk (segment {seg_idx})"))?;
         info!(
             "segment {}/{}: avc in {:.1}s, output {:?}",
             seg_idx + 1,

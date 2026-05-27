@@ -674,6 +674,68 @@ pub fn denoise_ai2v_with_cond(
     num_ref_latents: usize,
     ref_img_index: Option<usize>,
 ) -> Result<Tensor> {
+    denoise_ai2v_with_cond_multitalk(
+        dit,
+        scheduler,
+        initial_latents,
+        prompt_embeds_cat,
+        negative_prompt_embeds,
+        prompt_attention_mask_cat,
+        negative_prompt_attention_mask,
+        audio_embs_cat,
+        audio_uncond,
+        text_guidance_scale,
+        audio_guidance_scale,
+        dit_dtype,
+        num_cond_latents,
+        num_ref_latents,
+        ref_img_index,
+        None,
+        None,
+    )
+}
+
+/// Multitalk-mode-aware variant of [`denoise_ai2v_with_cond`].
+///
+/// When `ref_target_masks` is `Some` and CFG is enabled, the denoise loop
+/// switches to the three-call CFG path that Python uses at
+/// `pipeline_longcat_video_avatar.py:1407-1435`: one DiT call with
+/// uncond text + cond audio, one with cond text + cond audio, one with
+/// uncond text + uncond audio. The three predictions are combined into
+/// the same `uncond + text*(cond - uncond_text) + audio*(uncond_text -
+/// uncond)` mix as the singletalk dual-CFG path.
+///
+/// Contract for multitalk inputs (B_latent=1 throughout):
+/// - `initial_latents`: `(1, C, N_t, H, W)`.
+/// - `prompt_embeds_cat`: `(2, 1, M, C)` — `[neg_emb, pos_emb]`.
+/// - `audio_embs_cat`: `(2*human_num, T_audio, ...)` — two identical
+///   copies of the per-speaker audio.
+/// - `audio_uncond`: `(human_num, T_audio, ...)` — zeros.
+/// - `ref_target_masks`: `(human_num, H_src, W_src)`.
+/// - `human_num`: matches `ref_target_masks.dim(0)`.
+///
+/// When `ref_target_masks` is `None`, behavior is identical to the
+/// singletalk path (uses the batched dual-CFG variant).
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_ai2v_with_cond_multitalk(
+    dit: &LongCatVideoAvatarTransformer3D,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    initial_latents: &Tensor,
+    prompt_embeds_cat: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask_cat: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs_cat: &Tensor,
+    audio_uncond: &Tensor,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    dit_dtype: DType,
+    num_cond_latents: usize,
+    num_ref_latents: usize,
+    ref_img_index: Option<usize>,
+    ref_target_masks: Option<&Tensor>,
+    human_num: Option<usize>,
+) -> Result<Tensor> {
     let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
     let num_steps = timesteps_host.len();
     let span = info_span!(
@@ -692,7 +754,36 @@ pub fn denoise_ai2v_with_cond(
             "denoise_ai2v: num_cond_latents ({num_cond_latents}) must be < n_t ({n_t})"
         );
     }
-    if prompt_embeds_cat.dim(0)? != 2 * b
+    let multitalk = ref_target_masks.is_some();
+    if multitalk {
+        // Multitalk mode: B_latent=1; audio batch = human_num per call;
+        // prompts still come as (neg, pos) pair of 1-batch tensors.
+        if b != 1 {
+            candle_core::bail!(
+                "denoise_ai2v multitalk: latent batch B must be 1, got {b}"
+            );
+        }
+        let hn = human_num.ok_or_else(|| candle_core::Error::Msg(
+            "denoise_ai2v multitalk: human_num must be provided alongside ref_target_masks".into(),
+        ))?;
+        if prompt_embeds_cat.dim(0)? != 2
+            || negative_prompt_embeds.dim(0)? != 1
+            || audio_embs_cat.dim(0)? != 2 * hn
+            || audio_uncond.dim(0)? != hn
+        {
+            candle_core::bail!(
+                "denoise_ai2v multitalk: contract — prompt_embeds_cat=2, negative_prompt_embeds=1, \
+                 audio_embs_cat=2*human_num={}, audio_uncond=human_num={}",
+                2 * hn, hn
+            );
+        }
+        if ref_target_masks.unwrap().dim(0)? != hn {
+            candle_core::bail!(
+                "denoise_ai2v multitalk: ref_target_masks.shape[0]={} != human_num={}",
+                ref_target_masks.unwrap().dim(0)?, hn
+            );
+        }
+    } else if prompt_embeds_cat.dim(0)? != 2 * b
         || audio_embs_cat.dim(0)? != 2 * b
         || negative_prompt_embeds.dim(0)? != b
         || audio_uncond.dim(0)? != b
@@ -738,48 +829,108 @@ pub fn denoise_ai2v_with_cond(
         kv_cache_dict: None,
         return_kv: false,
         skip_crs_attn: false,
-        ref_target_masks: None,
-        human_num: None,
+        ref_target_masks,
+        human_num,
+    };
+
+    // Pre-slice the (neg, pos) prompt pair once when in multitalk mode.
+    // In singletalk mode these slices are unused.
+    let (pos_prompt, pos_prompt_mask): (Option<Tensor>, Option<Tensor>) = if multitalk {
+        let pos = prompt_embeds_cat.narrow(0, 1, 1)?.contiguous()?;
+        let pos_mask = if let Some(m) = prompt_attention_mask_cat {
+            Some(m.narrow(0, 1, 1)?.contiguous()?)
+        } else {
+            None
+        };
+        (Some(pos), pos_mask)
+    } else {
+        (None, None)
     };
 
     for (i, &t) in timesteps_host.iter().enumerate() {
         debug!(step = i, t = t, "denoise_ai2v step");
 
-        // First pass: doubled (uncond_text, cond) with audio conditioning.
-        let latent_2b = Tensor::cat(&[&latents, &latents], 0)?.to_dtype(dit_dtype)?;
-        // Per-frame timestep (2B, N_t), zeroed for the first num_cond_latents columns.
-        let t_per_frame_2b = (Tensor::ones((2 * b, n_t), dit_dtype, latents.device())? * t as f64)?;
-        let t_per_frame_2b = t_per_frame_2b.broadcast_mul(&zero_mask)?;
-        let (noise_2b, _) = dit.forward_with_cond(
-            &latent_2b,
-            &t_per_frame_2b,
-            prompt_embeds_cat,
-            prompt_attention_mask_cat,
-            audio_embs_cat,
-            &dit_args,
-        )?;
-        let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
-        let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
+        let neg_noise = if multitalk {
+            // Three-call CFG path: each DiT call runs with B_latent=1 and a
+            // human_num-batch audio tensor. Mirrors
+            // `pipeline_longcat_video_avatar.py:1407-1435`.
+            let hn = human_num.unwrap();
+            let latent_1 = latents.to_dtype(dit_dtype)?;
+            let t_pf = (Tensor::ones((1, n_t), dit_dtype, latents.device())? * t as f64)?;
+            let t_pf = t_pf.broadcast_mul(&zero_mask)?;
+            let audio_cond_humans = audio_embs_cat.narrow(0, 0, hn)?.contiguous()?;
 
-        // Second pass: single fully-unconditional (neg prompt + zero audio).
-        let latent_b = latents.to_dtype(dit_dtype)?;
-        let t_per_frame_b = (Tensor::ones((b, n_t), dit_dtype, latents.device())? * t as f64)?;
-        let t_per_frame_b = t_per_frame_b.broadcast_mul(&zero_mask)?;
-        let (n_uncond, _) = dit.forward_with_cond(
-            &latent_b,
-            &t_per_frame_b,
-            negative_prompt_embeds,
-            negative_prompt_attention_mask,
-            audio_uncond,
-            &dit_args,
-        )?;
-        let n_uncond = n_uncond.to_dtype(DType::F32)?;
+            // 1. uncond_text + audio_cond
+            let (noise_ut, _) = dit.forward_with_cond(
+                &latent_1,
+                &t_pf,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                &audio_cond_humans,
+                &dit_args,
+            )?;
+            // 2. cond_text + audio_cond
+            let (noise_cond, _) = dit.forward_with_cond(
+                &latent_1,
+                &t_pf,
+                pos_prompt.as_ref().unwrap(),
+                pos_prompt_mask.as_ref(),
+                &audio_cond_humans,
+                &dit_args,
+            )?;
+            // 3. uncond_text + audio_uncond (zero audio)
+            let (noise_uncond, _) = dit.forward_with_cond(
+                &latent_1,
+                &t_pf,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                audio_uncond,
+                &dit_args,
+            )?;
+            let n_ut = noise_ut.to_dtype(DType::F32)?;
+            let n_cond = noise_cond.to_dtype(DType::F32)?;
+            let n_uncond = noise_uncond.to_dtype(DType::F32)?;
+            let text_term = ((n_cond - &n_ut)? * text_guidance_scale)?;
+            let audio_term = ((n_ut - &n_uncond)? * audio_guidance_scale)?;
+            let n_pred = ((n_uncond + text_term)? + audio_term)?;
+            n_pred.neg()?
+        } else {
+            // First pass: doubled (uncond_text, cond) with audio conditioning.
+            let latent_2b = Tensor::cat(&[&latents, &latents], 0)?.to_dtype(dit_dtype)?;
+            // Per-frame timestep (2B, N_t), zeroed for the first num_cond_latents columns.
+            let t_per_frame_2b = (Tensor::ones((2 * b, n_t), dit_dtype, latents.device())? * t as f64)?;
+            let t_per_frame_2b = t_per_frame_2b.broadcast_mul(&zero_mask)?;
+            let (noise_2b, _) = dit.forward_with_cond(
+                &latent_2b,
+                &t_per_frame_2b,
+                prompt_embeds_cat,
+                prompt_attention_mask_cat,
+                audio_embs_cat,
+                &dit_args,
+            )?;
+            let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
+            let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
 
-        // Dual-CFG mix (identical to at2v).
-        let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
-        let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
-        let n_pred = ((n_uncond + text_term)? + audio_term)?;
-        let neg_noise = n_pred.neg()?;
+            // Second pass: single fully-unconditional (neg prompt + zero audio).
+            let latent_b = latents.to_dtype(dit_dtype)?;
+            let t_per_frame_b = (Tensor::ones((b, n_t), dit_dtype, latents.device())? * t as f64)?;
+            let t_per_frame_b = t_per_frame_b.broadcast_mul(&zero_mask)?;
+            let (n_uncond, _) = dit.forward_with_cond(
+                &latent_b,
+                &t_per_frame_b,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                audio_uncond,
+                &dit_args,
+            )?;
+            let n_uncond = n_uncond.to_dtype(DType::F32)?;
+
+            // Dual-CFG mix (identical to at2v).
+            let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
+            let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
+            let n_pred = ((n_uncond + text_term)? + audio_term)?;
+            n_pred.neg()?
+        };
 
         // Scheduler step only on the trailing (non-conditioning) latents.
         let neg_noise_tail = neg_noise.narrow(2, num_cond_latents, n_t - num_cond_latents)?;
@@ -835,6 +986,56 @@ pub fn denoise_avc_with_kv_cache(
     num_ref_latents: usize,
     ref_img_index: Option<usize>,
 ) -> Result<Tensor> {
+    denoise_avc_with_kv_cache_multitalk(
+        dit,
+        scheduler,
+        initial_latents,
+        raw_audio_embs,
+        prompt_embeds_cat,
+        negative_prompt_embeds,
+        prompt_attention_mask_cat,
+        negative_prompt_attention_mask,
+        audio_embs_cat,
+        audio_uncond,
+        text_guidance_scale,
+        audio_guidance_scale,
+        dit_dtype,
+        num_cond_latents,
+        num_ref_latents,
+        ref_img_index,
+        None,
+        None,
+    )
+}
+
+/// Multitalk-aware variant of [`denoise_avc_with_kv_cache`].
+///
+/// Same semantics as [`denoise_ai2v_with_cond_multitalk`] for the
+/// `ref_target_masks`/`human_num` arguments. The cache-populate step
+/// (`skip_crs_attn=true`) doesn't touch the multitalk path — it runs
+/// once with singletalk shapes. Only the per-step denoise call uses
+/// the three-call CFG split in multitalk mode.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_avc_with_kv_cache_multitalk(
+    dit: &LongCatVideoAvatarTransformer3D,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    initial_latents: &Tensor,
+    raw_audio_embs: &Tensor,
+    prompt_embeds_cat: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask_cat: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs_cat: &Tensor,
+    audio_uncond: &Tensor,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    dit_dtype: DType,
+    num_cond_latents: usize,
+    num_ref_latents: usize,
+    ref_img_index: Option<usize>,
+    ref_target_masks: Option<&Tensor>,
+    human_num: Option<usize>,
+) -> Result<Tensor> {
     let timesteps_host: Vec<f32> = scheduler.timesteps.to_vec1::<f32>()?;
     let num_steps = timesteps_host.len();
     let span = info_span!(
@@ -853,6 +1054,28 @@ pub fn denoise_avc_with_kv_cache(
         candle_core::bail!(
             "denoise_avc_with_kv_cache: num_cond_latents ({num_cond_latents}) must be < n_t ({n_t})"
         );
+    }
+    let multitalk = ref_target_masks.is_some();
+    if multitalk {
+        if b != 1 {
+            candle_core::bail!(
+                "denoise_avc_with_kv_cache multitalk: latent batch B must be 1, got {b}"
+            );
+        }
+        let hn = human_num.ok_or_else(|| candle_core::Error::Msg(
+            "denoise_avc_with_kv_cache multitalk: human_num required with ref_target_masks".into(),
+        ))?;
+        if prompt_embeds_cat.dim(0)? != 2
+            || negative_prompt_embeds.dim(0)? != 1
+            || audio_embs_cat.dim(0)? != 2 * hn
+            || audio_uncond.dim(0)? != hn
+        {
+            candle_core::bail!(
+                "denoise_avc_with_kv_cache multitalk: contract — prompt_embeds_cat=2, \
+                 negative_prompt_embeds=1, audio_embs_cat=2*human_num={}, audio_uncond=human_num={}",
+                2 * hn, hn
+            );
+        }
     }
 
     // --- Phase 1: cache populate -------------------------------------
@@ -881,15 +1104,30 @@ pub fn denoise_avc_with_kv_cache(
         kv_cache_dict: None,
         return_kv: true,
         skip_crs_attn: true,
+        // Cache populate doesn't compute the multitalk attn map (skip_crs_attn
+        // bypasses the audio cross-attn entirely, and the self-attn cache
+        // is per-block (k, v) regardless of multitalk). Stay singletalk
+        // here even if the denoise loop is multitalk — the DiT's audio
+        // preprocessing then expects audio_embs with batch == latent batch.
         ref_target_masks: None,
         human_num: None,
+    };
+    // Singletalk-shape audio for the cache populate: the DiT's
+    // prepare_audio_hidden_states expects audio.dim(0) == latent.dim(0)
+    // in singletalk mode. In multitalk the caller passes raw_audio_embs
+    // with batch = human_num; slice one entry so the cache populate sees
+    // a B=1 audio tensor. Content is irrelevant because skip_crs_attn=true.
+    let raw_audio_for_cache = if multitalk {
+        raw_audio_embs.narrow(0, 0, 1)?.contiguous()?
+    } else {
+        raw_audio_embs.clone()
     };
     let (_, kv_cache_dict) = dit.forward_with_cond(
         &cond_latents,
         &timestep_zero,
         &empty_text,
         None,
-        raw_audio_embs,
+        &raw_audio_for_cache,
         &cache_args,
     )?;
     let kv_cache_dict = kv_cache_dict.ok_or_else(|| {
@@ -913,50 +1151,98 @@ pub fn denoise_avc_with_kv_cache(
         kv_cache_dict: Some(&kv_cache_dict),
         return_kv: false,
         skip_crs_attn: false,
-        ref_target_masks: None,
-        human_num: None,
+        ref_target_masks,
+        human_num,
+    };
+
+    // Multitalk: pre-slice the (neg, pos) prompt pair.
+    let (pos_prompt, pos_prompt_mask): (Option<Tensor>, Option<Tensor>) = if multitalk {
+        let pos = prompt_embeds_cat.narrow(0, 1, 1)?.contiguous()?;
+        let pos_mask = if let Some(m) = prompt_attention_mask_cat {
+            Some(m.narrow(0, 1, 1)?.contiguous()?)
+        } else {
+            None
+        };
+        (Some(pos), pos_mask)
+    } else {
+        (None, None)
     };
 
     for (i, &t) in timesteps_host.iter().enumerate() {
         debug!(step = i, t = t, "denoise_avc_with_kv_cache step");
 
-        // First pass: doubled batch (uncond_text, cond) with audio.
-        let latent_2b = Tensor::cat(&[&latents_noise, &latents_noise], 0)?.to_dtype(dit_dtype)?;
-        // Per-frame timestep (2B, noise_t) — uniform t across all noise
-        // frames (no cond zeroing in the cached path; cond isn't in
-        // `latents` anymore).
-        let t_per_frame_2b =
-            (Tensor::ones((2 * b, noise_t), dit_dtype, latents_noise.device())? * t as f64)?;
-        let (noise_2b, _) = dit.forward_with_cond(
-            &latent_2b,
-            &t_per_frame_2b,
-            prompt_embeds_cat,
-            prompt_attention_mask_cat,
-            audio_embs_cat,
-            &denoise_args,
-        )?;
-        let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
-        let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
+        let neg_noise = if multitalk {
+            let hn = human_num.unwrap();
+            let latent_1 = latents_noise.to_dtype(dit_dtype)?;
+            let t_pf =
+                (Tensor::ones((1, noise_t), dit_dtype, latents_noise.device())? * t as f64)?;
+            let audio_cond_humans = audio_embs_cat.narrow(0, 0, hn)?.contiguous()?;
 
-        // Second pass: fully-unconditional (neg prompt + zero audio).
-        let latent_b = latents_noise.to_dtype(dit_dtype)?;
-        let t_per_frame_b =
-            (Tensor::ones((b, noise_t), dit_dtype, latents_noise.device())? * t as f64)?;
-        let (n_uncond, _) = dit.forward_with_cond(
-            &latent_b,
-            &t_per_frame_b,
-            negative_prompt_embeds,
-            negative_prompt_attention_mask,
-            audio_uncond,
-            &denoise_args,
-        )?;
-        let n_uncond = n_uncond.to_dtype(DType::F32)?;
+            let (noise_ut, _) = dit.forward_with_cond(
+                &latent_1, &t_pf, negative_prompt_embeds,
+                negative_prompt_attention_mask, &audio_cond_humans, &denoise_args,
+            )?;
+            let (noise_cond, _) = dit.forward_with_cond(
+                &latent_1, &t_pf, pos_prompt.as_ref().unwrap(),
+                pos_prompt_mask.as_ref(), &audio_cond_humans, &denoise_args,
+            )?;
+            let (noise_uncond, _) = dit.forward_with_cond(
+                &latent_1, &t_pf, negative_prompt_embeds,
+                negative_prompt_attention_mask, audio_uncond, &denoise_args,
+            )?;
+            let n_ut = noise_ut.to_dtype(DType::F32)?;
+            let n_cond = noise_cond.to_dtype(DType::F32)?;
+            let n_uncond = noise_uncond.to_dtype(DType::F32)?;
+            let text_term = ((n_cond - &n_ut)? * text_guidance_scale)?;
+            let audio_term = ((n_ut - &n_uncond)? * audio_guidance_scale)?;
+            let n_pred = ((n_uncond + text_term)? + audio_term)?;
+            n_pred.neg()?
+        } else {
+            // First pass: doubled batch (uncond_text, cond) with audio.
+            let latent_2b =
+                Tensor::cat(&[&latents_noise, &latents_noise], 0)?.to_dtype(dit_dtype)?;
+            // Per-frame timestep (2B, noise_t) — uniform t across all noise
+            // frames (no cond zeroing in the cached path; cond isn't in
+            // `latents` anymore).
+            let t_per_frame_2b = (Tensor::ones(
+                (2 * b, noise_t),
+                dit_dtype,
+                latents_noise.device(),
+            )? * t as f64)?;
+            let (noise_2b, _) = dit.forward_with_cond(
+                &latent_2b,
+                &t_per_frame_2b,
+                prompt_embeds_cat,
+                prompt_attention_mask_cat,
+                audio_embs_cat,
+                &denoise_args,
+            )?;
+            let n_uncond_text = noise_2b.narrow(0, 0, b)?.to_dtype(DType::F32)?;
+            let n_cond = noise_2b.narrow(0, b, b)?.to_dtype(DType::F32)?;
 
-        // Dual-CFG mix (same as non-cached path).
-        let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
-        let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
-        let n_pred = ((n_uncond + text_term)? + audio_term)?;
-        let neg_noise = n_pred.neg()?;
+            // Second pass: fully-unconditional (neg prompt + zero audio).
+            let latent_b = latents_noise.to_dtype(dit_dtype)?;
+            let t_per_frame_b = (Tensor::ones(
+                (b, noise_t),
+                dit_dtype,
+                latents_noise.device(),
+            )? * t as f64)?;
+            let (n_uncond, _) = dit.forward_with_cond(
+                &latent_b,
+                &t_per_frame_b,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+                audio_uncond,
+                &denoise_args,
+            )?;
+            let n_uncond = n_uncond.to_dtype(DType::F32)?;
+
+            // Dual-CFG mix (same as non-cached path).
+            let text_term = ((n_cond - &n_uncond_text)? * text_guidance_scale)?;
+            let audio_term = ((n_uncond_text - &n_uncond)? * audio_guidance_scale)?;
+            let n_pred = ((n_uncond + text_term)? + audio_term)?;
+            n_pred.neg()?
+        };
 
         // Full scheduler step on the noise latents (no cond pinning).
         latents_noise = scheduler.step(&neg_noise, t, &latents_noise)?;
@@ -1181,6 +1467,135 @@ pub fn generate_avc_with_embeds_full(
     dit_dtype: DType,
     vae_dtype: DType,
 ) -> Result<Tensor> {
+    generate_avc_with_embeds_full_multitalk(
+        dit,
+        vae,
+        scheduler,
+        cond_video_5d,
+        ref_latent,
+        ref_img_index,
+        prompt_embeds,
+        negative_prompt_embeds,
+        prompt_attention_mask,
+        negative_prompt_attention_mask,
+        audio_embs,
+        height,
+        width,
+        num_frames,
+        num_cond_frames,
+        num_inference_steps,
+        text_guidance_scale,
+        audio_guidance_scale,
+        enhance_hf,
+        use_distill,
+        use_kv_cache,
+        cfg,
+        device,
+        initial_latents,
+        dit_dtype,
+        vae_dtype,
+        None,
+        None,
+    )
+}
+
+/// Multitalk-aware variant of [`generate_avc_with_embeds_full`].
+///
+/// When `ref_target_masks` is `Some(masks)`:
+/// - `masks` shape: `(human_num, H_src, W_src)`. Source resolution can
+///   be anything; the DiT resizes it to the latent grid `(N_h, N_w)`.
+/// - `human_num`: if `None`, defaults to `masks.dim(0)`. Must match
+///   `masks.dim(0)` when provided.
+/// - `audio_embs` must have batch == `human_num` (one per speaker).
+/// - `prompt_embeds` / `negative_prompt_embeds` / `cond_video_5d` /
+///   `ref_latent` must all be batch=1 — the pipeline enforces single-prompt
+///   for multitalk to match Python (which calls dit with `[:1]` slices).
+///
+/// When `ref_target_masks` is `None`, behavior is identical to
+/// [`generate_avc_with_embeds_full`].
+#[allow(clippy::too_many_arguments)]
+pub fn generate_avc_with_embeds_full_multitalk(
+    dit: &LongCatVideoAvatarTransformer3D,
+    vae: &AutoencoderKLWan,
+    scheduler: &mut FlowMatchEulerDiscreteScheduler,
+    cond_video_5d: &Tensor,
+    ref_latent: Option<&Tensor>,
+    ref_img_index: Option<usize>,
+    prompt_embeds: &Tensor,
+    negative_prompt_embeds: &Tensor,
+    prompt_attention_mask: Option<&Tensor>,
+    negative_prompt_attention_mask: Option<&Tensor>,
+    audio_embs: &Tensor,
+    height: usize,
+    width: usize,
+    num_frames: usize,
+    num_cond_frames: usize,
+    num_inference_steps: usize,
+    text_guidance_scale: f64,
+    audio_guidance_scale: f64,
+    enhance_hf: bool,
+    use_distill: bool,
+    use_kv_cache: bool,
+    cfg: &T2VConfig,
+    device: &Device,
+    initial_latents: Option<&Tensor>,
+    dit_dtype: DType,
+    vae_dtype: DType,
+    ref_target_masks: Option<&Tensor>,
+    human_num: Option<usize>,
+) -> Result<Tensor> {
+    // Resolve effective human_num and validate the multitalk batch contract
+    // before we incur VAE encode cost.
+    let multitalk = ref_target_masks.is_some();
+    let resolved_human_num = if multitalk {
+        let masks = ref_target_masks.unwrap();
+        let mask_b = masks.dim(0)?;
+        match human_num {
+            Some(hn) => {
+                if hn != mask_b {
+                    candle_core::bail!(
+                        "generate_avc_with_embeds_full_multitalk: human_num={hn} != \
+                         ref_target_masks.dim(0)={mask_b}"
+                    );
+                }
+                Some(hn)
+            }
+            None => Some(mask_b),
+        }
+    } else {
+        None
+    };
+    if multitalk {
+        let hn = resolved_human_num.unwrap();
+        // prompt + cond_video must be batch=1.
+        if prompt_embeds.dim(0)? != 1
+            || negative_prompt_embeds.dim(0)? != 1
+            || cond_video_5d.dim(0)? != 1
+        {
+            candle_core::bail!(
+                "generate_avc multitalk: prompt_embeds / negative_prompt_embeds / \
+                 cond_video_5d batch must all be 1 (got {}/{}/{})",
+                prompt_embeds.dim(0)?,
+                negative_prompt_embeds.dim(0)?,
+                cond_video_5d.dim(0)?
+            );
+        }
+        // audio_embs batch must equal human_num.
+        if audio_embs.dim(0)? != hn {
+            candle_core::bail!(
+                "generate_avc multitalk: audio_embs batch ({}) != human_num ({hn})",
+                audio_embs.dim(0)?
+            );
+        }
+        if let Some(rl) = ref_latent {
+            if rl.dim(0)? != 1 {
+                candle_core::bail!(
+                    "generate_avc multitalk: ref_latent batch must be 1, got {}",
+                    rl.dim(0)?
+                );
+            }
+        }
+    }
     if use_distill && enhance_hf {
         candle_core::bail!(
             "generate_avc_with_embeds_full: use_distill and enhance_hf are mutually exclusive \
@@ -1195,7 +1610,9 @@ pub fn generate_avc_with_embeds_full(
             batch_size
         );
     }
-    if audio_embs.dim(0)? != batch_size {
+    if !multitalk && audio_embs.dim(0)? != batch_size {
+        // Singletalk: audio batch must equal latent batch. In multitalk
+        // audio batch == human_num (validated above).
         candle_core::bail!(
             "audio_embs batch ({}) must match prompt_embeds batch ({})",
             audio_embs.dim(0)?,
@@ -1324,6 +1741,12 @@ pub fn generate_avc_with_embeds_full(
 
     // 3. Doubled prompt + audio + unconditional pre-built tensors,
     //    identical to ai2v/at2v.
+    //
+    // In multitalk mode the latent batch is 1 (B=1) so `prompt_embeds_cat`
+    // is `(2, 1, M, C)`. The audio batch is `human_num` (not 2*B), and
+    // `audio_embs_cat` is `(2*human_num, ...)` — two identical copies of
+    // the per-speaker audio, matching the Python
+    // `audio_cond_embs = cat([audio_cond, audio_cond])` line 1320.
     let prompt_embeds_cat = Tensor::cat(&[negative_prompt_embeds, prompt_embeds], 0)?
         .to_dtype(dit_dtype)?;
     let audio_embs_cat = Tensor::cat(&[audio_embs, audio_embs], 0)?.to_dtype(dit_dtype)?;
@@ -1364,7 +1787,7 @@ pub fn generate_avc_with_embeds_full(
     //    the cond latents pinned in `latents` and uses the asymmetric
     //    self-attention branches at each step.
     let mut final_latents = if use_kv_cache {
-        denoise_avc_with_kv_cache(
+        denoise_avc_with_kv_cache_multitalk(
             dit,
             scheduler,
             &latents,
@@ -1381,9 +1804,11 @@ pub fn generate_avc_with_embeds_full(
             num_cond_latents,
             num_ref_latents,
             ref_img_idx,
+            ref_target_masks,
+            resolved_human_num,
         )?
     } else {
-        denoise_ai2v_with_cond(
+        denoise_ai2v_with_cond_multitalk(
             dit,
             scheduler,
             &latents,
@@ -1399,6 +1824,8 @@ pub fn generate_avc_with_embeds_full(
             num_cond_latents,
             num_ref_latents,
             ref_img_idx,
+            ref_target_masks,
+            resolved_human_num,
         )?
     };
 
