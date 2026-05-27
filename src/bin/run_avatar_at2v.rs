@@ -450,13 +450,17 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let dit_vb = match (args.int8, args.lora_path.as_ref()) {
         (true, Some(lora_path)) => {
+            // Merge at the final dtype (bf16) for the INT8 composed path —
+            // F32 intermediates for 336 LoRA-merged DiT modules OOM the
+            // GPU. The INT8 base is already 8-bit so F32 merge precision
+            // is overkill.
             let (vb, int8_stats, lora_stats) = unsafe {
                 open_sharded_safetensors_int8_with_lora(
                     &args.avatar_dir,
                     lora_path,
                     args.lora_multiplier,
                     dtype,
-                    DType::F32,
+                    dtype,
                     &device,
                 )
                 .context("avatar DiT shards (INT8 dequant + LoRA)")?
