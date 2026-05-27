@@ -202,7 +202,8 @@ impl LongCatVideoAvatarTransformer3D {
     ) -> Result<(Tensor, Option<KvCacheDict>)> {
         let (_, _, t_in, _, _) = hidden_states.dims5()?;
         let n_t = t_in / self.cfg.patch_size.0;
-        let audio_hidden = self.prepare_audio_hidden_states(audio_embs, n_t)?;
+        let multitalk = args.ref_target_masks.is_some();
+        let audio_hidden = self.prepare_audio_hidden_states_with_mode(audio_embs, n_t, multitalk)?;
         self.forward_with_cond_and_audio(
             hidden_states,
             timestep,
@@ -213,15 +214,32 @@ impl LongCatVideoAvatarTransformer3D {
         )
     }
 
-    /// Build the `(B*N_t, M, C)` audio context tokens fed to each avatar
-    /// block, from the raw `audio_embs`. Mirrors the einops rearrange
-    /// dance in `avatar/longcat_video_dit_avatar.py:420-450`.
+    /// Singletalk-mode wrapper around
+    /// [`Self::prepare_audio_hidden_states_with_mode`].
     ///
-    /// Returns the `(B*N_t, context_tokens, output_dim)` tensor.
+    /// Returns `(B*N_t, context_tokens, output_dim)`.
     pub fn prepare_audio_hidden_states(
         &self,
         audio_embs: &Tensor,
         n_t: usize,
+    ) -> Result<Tensor> {
+        self.prepare_audio_hidden_states_with_mode(audio_embs, n_t, false)
+    }
+
+    /// Build the audio context tokens fed to each avatar block, from the
+    /// raw `audio_embs`. Mirrors the einops rearrange dance in
+    /// `avatar/longcat_video_dit_avatar.py:420-450`.
+    ///
+    /// When `multitalk == false` returns `(B*N_t, context_tokens, output_dim)`.
+    /// When `multitalk == true` returns `(N_t, B*context_tokens, output_dim)`
+    /// — the per-frame B-way concat that Python does at
+    /// `longcat_video_dit_avatar.py:446-448`. The caller is responsible for
+    /// pairing this with `human_num = B` and a latent-batch of 1.
+    pub fn prepare_audio_hidden_states_with_mode(
+        &self,
+        audio_embs: &Tensor,
+        n_t: usize,
+        multitalk: bool,
     ) -> Result<Tensor> {
         let dims = audio_embs.dims();
         if dims.len() != 5 {
@@ -318,9 +336,25 @@ impl LongCatVideoAvatarTransformer3D {
             candle_core::bail!("audio_proj output T={video_length} < N_t={n_t}");
         }
         let tail = audio_hidden.narrow(1, video_length - n_t, n_t)?.contiguous()?;
-        // rearrange "b t n c -> (b t) n c" = reshape.
+        // (B, N_t, context_tokens, output_dim).
         let (b_, t_, n_, c_) = tail.dims4()?;
-        tail.reshape((b_ * t_, n_, c_))
+        if multitalk {
+            // Multitalk: "B N_t M C -> N_t (B*M) C". Each frame's audio
+            // tokens are concat'd across humans. Mirrors
+            // `longcat_video_dit_avatar.py:446-448`:
+            //   audio_hidden_states = torch.concat(audio_hidden_states.split(1), dim=2)
+            //   audio_hidden_states = audio_hidden_states.squeeze(0)
+            // Splitting on dim=0 (B) into B chunks of shape (1, N_t, M, C),
+            // then concat on dim=2 (M) gives (1, N_t, B*M, C); squeeze(0)
+            // gives (N_t, B*M, C). Equivalent to
+            // permute(1, 0, 2, 3).reshape(N_t, B*M, C).
+            tail.permute([1, 0, 2, 3])?
+                .contiguous()?
+                .reshape((t_, b_ * n_, c_))
+        } else {
+            // Singletalk: "B N_t M C -> (B N_t) M C" = a flat reshape.
+            tail.reshape((b_ * t_, n_, c_))
+        }
     }
 
     /// Forward with already-prepared audio context tokens. Text-to-video only.
@@ -461,6 +495,15 @@ impl LongCatVideoAvatarTransformer3D {
         let y = y4.squeeze(1)?;
 
         // 4. Block stack — thread per-block KV-cache + cond args.
+        // Pre-compute `token_ref_target_masks` once at the DiT level: resize
+        // from `(human_num, H_src, W_src)` to `(human_num, N_h, N_w)` via
+        // nearest-neighbor interp, threshold > 0, flatten to
+        // `(human_num, N_h*N_w)`. Mirrors
+        // `longcat_video_dit_avatar.py:455-461`.
+        let token_ref_target_masks = match args.ref_target_masks {
+            Some(masks) => Some(resize_token_ref_target_masks(masks, n_h, n_w)?),
+            None => None,
+        };
         let mut hs = x;
         let mut out_kv: Option<KvCacheDict> = if args.return_kv {
             Some(KvCacheDict::with_capacity(self.blocks.len()))
@@ -480,6 +523,8 @@ impl LongCatVideoAvatarTransformer3D {
                 kv_cache: kv_in,
                 return_kv: args.return_kv,
                 skip_crs_attn: args.skip_crs_attn,
+                token_ref_target_masks: token_ref_target_masks.as_ref(),
+                human_num: args.human_num,
             };
             let (h_out, kv) = block.forward_with_cond(
                 &hs,
@@ -536,6 +581,72 @@ pub struct DitCondArgs<'a> {
     pub return_kv: bool,
     /// Skip text + audio cross-attns (used by `_cache_clean_latents`).
     pub skip_crs_attn: bool,
+    /// Multitalk-mode reference target masks, shape `(human_num, H, W)`
+    /// at source resolution. When `Some`, the DiT prepares
+    /// `token_ref_target_masks` via nearest-neighbor interpolation to
+    /// `(N_h, N_w)`, flattens to `(human_num, N_h*N_w)`, and threads it
+    /// through every block. Mirrors Python `ref_target_masks` from
+    /// `longcat_video_dit_avatar.py:393`.
+    pub ref_target_masks: Option<&'a Tensor>,
+    /// Multitalk-mode speaker count. When `ref_target_masks` is set,
+    /// this is `len(audio_hidden_states)` from
+    /// `longcat_video_dit_avatar.py:446` — i.e. the leading dim of the
+    /// audio_embs tensor *before* the multi-speaker concat.
+    pub human_num: Option<usize>,
+}
+
+/// Resize the per-human `ref_target_masks` from its source resolution to
+/// the latent grid `(N_h, N_w)`, threshold to binary, and flatten the
+/// spatial axes. Mirrors `longcat_video_dit_avatar.py:455-461`:
+/// ```text
+/// ref_target_masks = ref_target_masks.unsqueeze(0).to(float32)      # [1, B, H, W]
+/// token = F.interpolate(ref_target_masks, size=(N_h, N_w), mode='nearest')
+/// token = token.squeeze(0)                                          # [B, N_h, N_w]
+/// token = (token > 0).to(dtype)
+/// token = token.view(B, -1)                                         # [B, N_h*N_w]
+/// ```
+///
+/// Returns a `(human_num, N_h*N_w)` F32 binary tensor on the input's
+/// device. The exact dtype used downstream is irrelevant — the multitalk
+/// math casts again as needed.
+fn resize_token_ref_target_masks(
+    masks: &Tensor,
+    n_h: usize,
+    n_w: usize,
+) -> Result<Tensor> {
+    let dims = masks.dims();
+    if dims.len() != 3 {
+        candle_core::bail!(
+            "ref_target_masks must be rank-3 (human_num, H, W), got {:?}",
+            dims
+        );
+    }
+    let (human_num, src_h, src_w) = (dims[0], dims[1], dims[2]);
+    if human_num == 0 {
+        candle_core::bail!("ref_target_masks human_num must be > 0");
+    }
+    if src_h == 0 || src_w == 0 {
+        candle_core::bail!(
+            "ref_target_masks spatial dims must be > 0, got {src_h}x{src_w}"
+        );
+    }
+
+    let masks_f32 = masks.to_dtype(DType::F32)?;
+    let m_v: Vec<f32> = masks_f32.flatten_all()?.to_vec1::<f32>()?;
+    let stride_b = src_h * src_w;
+    let mut out = Vec::with_capacity(human_num * n_h * n_w);
+    for b in 0..human_num {
+        for y_dst in 0..n_h {
+            let y_src = (y_dst * src_h) / n_h;
+            for x_dst in 0..n_w {
+                let x_src = (x_dst * src_w) / n_w;
+                let idx = b * stride_b + y_src * src_w + x_src;
+                let v = m_v[idx];
+                out.push(if v > 0.0 { 1.0f32 } else { 0.0f32 });
+            }
+        }
+    }
+    Tensor::from_vec(out, &[human_num, n_h * n_w], masks.device())
 }
 
 /// Inverse of patch embedding. Identical to the helper in `super::super::dit`

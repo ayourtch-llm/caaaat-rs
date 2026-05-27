@@ -738,6 +738,8 @@ pub fn denoise_ai2v_with_cond(
         kv_cache_dict: None,
         return_kv: false,
         skip_crs_attn: false,
+        ref_target_masks: None,
+        human_num: None,
     };
 
     for (i, &t) in timesteps_host.iter().enumerate() {
@@ -879,6 +881,8 @@ pub fn denoise_avc_with_kv_cache(
         kv_cache_dict: None,
         return_kv: true,
         skip_crs_attn: true,
+        ref_target_masks: None,
+        human_num: None,
     };
     let (_, kv_cache_dict) = dit.forward_with_cond(
         &cond_latents,
@@ -909,6 +913,8 @@ pub fn denoise_avc_with_kv_cache(
         kv_cache_dict: Some(&kv_cache_dict),
         return_kv: false,
         skip_crs_attn: false,
+        ref_target_masks: None,
+        human_num: None,
     };
 
     for (i, &t) in timesteps_host.iter().enumerate() {

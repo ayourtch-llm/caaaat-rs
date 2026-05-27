@@ -210,18 +210,26 @@ impl LongCatAvatarSingleStreamBlock {
             mask_frame_range: args.mask_frame_range,
             return_kv: args.return_kv,
         };
-        let (x_s, kv_out) = if let Some(kv_cache) = args.kv_cache {
+        let (x_s, kv_out, x_ref_attn_map) = if let Some(kv_cache) = args.kv_cache {
             // Cached path: `x` is noise only, attention sees the full grid
             // (T_block + num_cond_latents).
             let full_grid = (t_block + args.num_cond_latents, h_dim, w_dim);
-            let out = self
-                .attn
-                .forward_with_kv_cache(&x_m, full_grid, kv_cache, &attn_args)?;
-            (out, None)
+            let (out, x_ref) = self.attn.forward_with_kv_cache_multitalk(
+                &x_m,
+                full_grid,
+                kv_cache,
+                &attn_args,
+                args.token_ref_target_masks,
+            )?;
+            (out, None, x_ref)
         } else {
-            let (out, kv) =
-                self.attn.forward_with_cond(&x_m, grid_size, &attn_args)?;
-            (out, kv)
+            let (out, kv, x_ref) = self.attn.forward_with_cond_multitalk(
+                &x_m,
+                grid_size,
+                &attn_args,
+                args.token_ref_target_masks,
+            )?;
+            (out, kv, x_ref)
         };
         let x_s4 = x_s.reshape((b, t_block, s_per_frame, c))?;
         let gated = gate_msa
@@ -277,12 +285,16 @@ impl LongCatAvatarSingleStreamBlock {
         // SingleStreamAttention batch check
         // (`cond_batch == B*n_t`) demanded matching n_t = T_noise.
         let full_t_for_audio = t_block;
-        let (audio_cond_pad, audio_out_noise) = self.audio_cross_attn.forward_with_cond_skip(
-            &video_normed,
-            &audio_normed,
-            full_t_for_audio,
-            audio_cond_latents,
-        )?;
+        let (audio_cond_pad, audio_out_noise) = self
+            .audio_cross_attn
+            .forward_with_cond_skip_multitalk(
+                &video_normed,
+                &audio_normed,
+                full_t_for_audio,
+                audio_cond_latents,
+                x_ref_attn_map.as_ref(),
+                args.human_num,
+            )?;
 
         // The audio_modulated path in Python applies the audio_adaln on the
         // NOISE portion only (t[:, num_cond_latents:]). Slice the adaLN
@@ -390,6 +402,16 @@ pub struct BlockCondArgs<'a> {
     pub return_kv: bool,
     /// Skip text + audio cross-attns. Used by `_cache_clean_latents`.
     pub skip_crs_attn: bool,
+    /// Multitalk-mode per-human reference masks, already flattened to
+    /// `(human_num, N_h*N_w)`. When `Some`, the self-attention path
+    /// computes an `x_ref_attn_map` and routes the audio cross-attention
+    /// per-speaker via 1D RoPE. Mirrors Python `token_ref_target_masks`
+    /// from `longcat_video_dit_avatar.py:460`.
+    pub token_ref_target_masks: Option<&'a Tensor>,
+    /// Multitalk-mode speaker count. Drives the audio encoder split (two
+    /// halves for `Some(2)`, three-way + background for `Some(>2)`).
+    /// Mirrors Python `human_num` from `longcat_video_dit_avatar.py:443-447`.
+    pub human_num: Option<usize>,
 }
 
 // `super::blocks` (AudioProjModel) is imported only for documentation /
