@@ -199,6 +199,38 @@ fn build_overrides(
     merge_dtype: DType,
     merge_device: &Device,
 ) -> Result<(HashMap<String, Tensor>, LoraOverlayStats)> {
+    build_lora_overrides_from(
+        lora,
+        multiplier,
+        merge_dtype,
+        merge_device,
+        |name| {
+            if base.get(name).is_err() {
+                Ok(None)
+            } else {
+                Ok(Some(base.load(name, merge_device)?))
+            }
+        },
+    )
+}
+
+/// Build LoRA merged overrides from a custom base-weight provider.
+///
+/// The provider closure returns `Ok(Some(base_weight))` if the LoRA
+/// module's `<module>.weight` exists in the source, `Ok(None)` if the
+/// module is absent (added to `skipped`), or `Err(_)` on a real I/O
+/// failure. This abstraction lets us compose LoRA on top of either a
+/// plain mmap'd safetensors checkpoint or an INT8-dequantized base.
+fn build_lora_overrides_from<F>(
+    lora: &HashMap<String, LoraEntry>,
+    multiplier: f32,
+    merge_dtype: DType,
+    merge_device: &Device,
+    mut load_base_weight: F,
+) -> Result<(HashMap<String, Tensor>, LoraOverlayStats)>
+where
+    F: FnMut(&str) -> Result<Option<Tensor>>,
+{
     let mut overrides = HashMap::with_capacity(lora.len());
     let mut skipped = Vec::new();
     // Deterministic order for any error messages and skipped logs.
@@ -206,15 +238,15 @@ fn build_overrides(
     paths.sort();
     for module_path in paths {
         let weight_key = format!("{module_path}.weight");
-        // `base.get(name)` succeeds iff the tensor exists in any shard.
-        if base.get(&weight_key).is_err() {
-            skipped.push(module_path.clone());
-            continue;
-        }
+        let base_w = match load_base_weight(&weight_key)? {
+            Some(t) => t,
+            None => {
+                skipped.push(module_path.clone());
+                continue;
+            }
+        };
         // Materialize the base weight on the merge device and merge dtype.
-        let base_w = base
-            .load(&weight_key, merge_device)?
-            .to_dtype(merge_dtype)?;
+        let base_w = base_w.to_device(merge_device)?.to_dtype(merge_dtype)?;
         let delta = lora[module_path].delta(multiplier, merge_dtype, merge_device)?;
         if delta.dims() != base_w.dims() {
             return Err(candle_core::Error::Msg(format!(
@@ -289,6 +321,96 @@ where
     let backend = OverlayBackend::new(overrides, base);
     let vb = VarBuilder::from_backend(Box::new(backend), dtype, device.clone());
     Ok((vb, stats))
+}
+
+/// Open a sharded INT8-quantized safetensors checkpoint AND pre-merge a
+/// LoRA on top of the dequantized weights. For modules covered by both
+/// the INT8 quant and a LoRA, the final override is
+/// `dequant(int8) + multiplier * lora_up @ lora_down`. Non-LoRA INT8
+/// modules pass through their dequantized weight; non-quantized non-LoRA
+/// tensors (biases, RmsNorm weights, the final-layer linear) remain
+/// mmap'd zero-copy.
+///
+/// Returns the `VarBuilder` plus two stats blobs so callers can sanity
+/// check that the dequant + merge both attached cleanly.
+///
+/// # Safety
+///
+/// Wraps `MmapedSafetensors::multi`; the mmap aliasing safety contract
+/// of [`crate::weights::open_sharded_safetensors`] applies.
+pub unsafe fn open_sharded_safetensors_int8_with_lora<P, L>(
+    dir: P,
+    lora_path: L,
+    multiplier: f32,
+    dtype: DType,
+    merge_dtype: DType,
+    device: &Device,
+) -> Result<(VarBuilder<'static>, Int8DequantStats, LoraOverlayStats)>
+where
+    P: AsRef<Path>,
+    L: AsRef<Path>,
+{
+    let dir = dir.as_ref();
+    let shards = list_safetensor_shards(dir)?;
+    tracing::info!(
+        "opening {} INT8 safetensor shards from {} (with LoRA overlay from {})",
+        shards.len(),
+        dir.display(),
+        lora_path.as_ref().display()
+    );
+    let base = unsafe { MmapedSafetensors::multi(&shards)? };
+
+    // Phase 1: INT8 dequant. Store at the final overlay dtype.
+    let int8_overrides = build_int8_overrides(&base, dtype, device)?;
+    let int8_stats = Int8DequantStats {
+        modules: int8_overrides.len(),
+    };
+    tracing::info!(
+        "INT8 dequant: materialized {} modules",
+        int8_stats.modules
+    );
+
+    // Phase 2: build LoRA overrides with a provider that checks the
+    // INT8 override map FIRST, then falls back to the mmap'd base. Any
+    // module covered by both the INT8 quant and the LoRA goes through
+    // `dequant(int8) + lora_delta`. Non-quantized LoRA-attached modules
+    // (e.g. the final-layer linear) still pick up the LoRA via the
+    // base-mmap fallback.
+    let lora = load_lora(lora_path.as_ref())
+        .map_err(|e| candle_core::Error::Msg(format!("load_lora: {e}")))?;
+    let (lora_overrides, lora_stats) = build_lora_overrides_from(
+        &lora,
+        multiplier,
+        merge_dtype,
+        device,
+        |name| {
+            if let Some(t) = int8_overrides.get(name) {
+                return Ok(Some(t.clone()));
+            }
+            if base.get(name).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(base.load(name, device)?))
+        },
+    )?;
+    tracing::info!(
+        "LoRA overlay (INT8 base): merged {} of {} modules ({} skipped)",
+        lora_stats.merged,
+        lora.len(),
+        lora_stats.skipped.len()
+    );
+
+    // Phase 3: union of overrides. LoRA-merged tensors win over the
+    // matching INT8 dequant entry (we already used that dequant inside
+    // the LoRA merge).
+    let mut final_overrides = int8_overrides;
+    for (k, v) in lora_overrides {
+        final_overrides.insert(k, v);
+    }
+
+    let backend = OverlayBackend::new(final_overrides, base);
+    let vb = VarBuilder::from_backend(Box::new(backend), dtype, device.clone());
+    Ok((vb, int8_stats, lora_stats))
 }
 
 fn build_int8_overrides(
@@ -592,6 +714,66 @@ mod tests {
             .unwrap();
         let o_vals: Vec<f32> = o.flatten_all().unwrap().to_vec1().unwrap();
         assert!(o_vals.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn int8_plus_lora_composes_dequant_then_delta() {
+        // Composed path: INT8 dequant produces `linear.weight`, then LoRA
+        // adds `multiplier * lora_up @ lora_down` on top.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let dequant_expected = write_int8_tiny(&path);
+
+        let dev = Device::Cpu;
+        let base = unsafe { MmapedSafetensors::new(&path).unwrap() };
+
+        // INT8 dequant for the quantized linear, materialized at F32.
+        let int8_overrides = build_int8_overrides(&base, DType::F32, &dev).unwrap();
+        assert!(int8_overrides.contains_key("linear.weight"));
+
+        // LoRA: rank-1 down (1,4) and up (3,1), both ones → delta = ones(3,4).
+        let down = Tensor::ones((1, 4), DType::F32, &dev).unwrap();
+        let up = Tensor::ones((3, 1), DType::F32, &dev).unwrap();
+        let mut lora = HashMap::new();
+        lora.insert(
+            "linear".to_string(),
+            LoraEntry {
+                lora_down: down,
+                lora_up: vec![up],
+                alpha_scale: 1.0,
+            },
+        );
+
+        // Compose: provider checks INT8 overrides first, falls back to mmap.
+        let (lora_overrides, lora_stats) = build_lora_overrides_from(
+            &lora,
+            1.0,
+            DType::F32,
+            &dev,
+            |name| {
+                if let Some(t) = int8_overrides.get(name) {
+                    return Ok(Some(t.clone()));
+                }
+                if base.get(name).is_err() {
+                    return Ok(None);
+                }
+                Ok(Some(base.load(name, &dev).unwrap()))
+            },
+        )
+        .unwrap();
+        assert_eq!(lora_stats.merged, 1);
+        assert!(lora_stats.skipped.is_empty());
+
+        // Final overlay: LoRA-merged values for `linear.weight`.
+        let merged = lora_overrides.get("linear.weight").unwrap();
+        let merged_vals: Vec<f32> = merged.flatten_all().unwrap().to_vec1().unwrap();
+        for (g, dq) in merged_vals.iter().zip(dequant_expected.iter()) {
+            // delta = 1.0 → merged should be dequant + 1.0.
+            assert!(
+                (g - (dq + 1.0)).abs() < 1e-5,
+                "got {g}, expected dequant({dq}) + 1.0"
+            );
+        }
     }
 
     #[test]

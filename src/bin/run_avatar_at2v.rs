@@ -44,7 +44,8 @@ use caaaat_rs::pipeline::text_to_video::{T2VConfig, encode_prompt, frames_to_con
 use caaaat_rs::text_processing::Umt5Tokenizer;
 use caaaat_rs::weights::open_sharded_safetensors;
 use caaaat_rs::weights_overlay::{
-    open_sharded_safetensors_int8, open_sharded_safetensors_with_lora,
+    open_sharded_safetensors_int8, open_sharded_safetensors_int8_with_lora,
+    open_sharded_safetensors_with_lora,
 };
 use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
@@ -232,13 +233,6 @@ impl Args {
             }
             None => None,
         };
-
-        if int8 && lora_path.is_some() {
-            bail!(
-                "--int8 + LoRA is not supported yet. Run either path standalone, \
-                 or omit --use-distill / pass --no-lora when using --int8."
-            );
-        }
 
         if num_segments < 1 {
             bail!("--num-segments must be >= 1");
@@ -453,42 +447,71 @@ fn main() -> Result<()> {
 
     // ---- 4. Avatar DiT ----
     let t = Instant::now();
-    let dit_vb = if args.int8 {
-        let (vb, stats) = unsafe {
-            open_sharded_safetensors_int8(&args.avatar_dir, dtype, &device)
-                .context("avatar DiT shards (INT8 dequant)")?
-        };
-        info!("INT8 dequant overlay: materialized {} modules", stats.modules);
-        vb
-    } else if let Some(lora_path) = args.lora_path.as_ref() {
-        let (vb, stats) = unsafe {
-            open_sharded_safetensors_with_lora(
-                &args.avatar_dir,
-                lora_path,
-                args.lora_multiplier,
-                dtype,
-                DType::F32,
-                &device,
-            )
-            .context("avatar DiT shards + LoRA")?
-        };
-        info!(
-            "LoRA overlay: merged {} modules (skipped {})",
-            stats.merged,
-            stats.skipped.len()
-        );
-        if !stats.skipped.is_empty() {
-            warn!(
-                "LoRA had {} unmatched modules; first 3: {:?}",
-                stats.skipped.len(),
-                stats.skipped.iter().take(3).collect::<Vec<_>>()
+    let dit_vb = match (args.int8, args.lora_path.as_ref()) {
+        (true, Some(lora_path)) => {
+            let (vb, int8_stats, lora_stats) = unsafe {
+                open_sharded_safetensors_int8_with_lora(
+                    &args.avatar_dir,
+                    lora_path,
+                    args.lora_multiplier,
+                    dtype,
+                    DType::F32,
+                    &device,
+                )
+                .context("avatar DiT shards (INT8 dequant + LoRA)")?
+            };
+            info!(
+                "INT8 dequant: {} modules; LoRA on top: merged {} (skipped {})",
+                int8_stats.modules,
+                lora_stats.merged,
+                lora_stats.skipped.len()
             );
+            if !lora_stats.skipped.is_empty() {
+                warn!(
+                    "LoRA had {} unmatched modules; first 3: {:?}",
+                    lora_stats.skipped.len(),
+                    lora_stats.skipped.iter().take(3).collect::<Vec<_>>()
+                );
+            }
+            vb
         }
-        vb
-    } else {
-        unsafe {
+        (true, None) => {
+            let (vb, stats) = unsafe {
+                open_sharded_safetensors_int8(&args.avatar_dir, dtype, &device)
+                    .context("avatar DiT shards (INT8 dequant)")?
+            };
+            info!("INT8 dequant overlay: materialized {} modules", stats.modules);
+            vb
+        }
+        (false, Some(lora_path)) => {
+            let (vb, stats) = unsafe {
+                open_sharded_safetensors_with_lora(
+                    &args.avatar_dir,
+                    lora_path,
+                    args.lora_multiplier,
+                    dtype,
+                    DType::F32,
+                    &device,
+                )
+                .context("avatar DiT shards + LoRA")?
+            };
+            info!(
+                "LoRA overlay: merged {} modules (skipped {})",
+                stats.merged,
+                stats.skipped.len()
+            );
+            if !stats.skipped.is_empty() {
+                warn!(
+                    "LoRA had {} unmatched modules; first 3: {:?}",
+                    stats.skipped.len(),
+                    stats.skipped.iter().take(3).collect::<Vec<_>>()
+                );
+            }
+            vb
+        }
+        (false, None) => unsafe {
             open_sharded_safetensors(&args.avatar_dir, &device).context("avatar DiT shards")?
-        }
+        },
     };
     let dit = LongCatVideoAvatarTransformer3D::new(
         LongCatAvatarDitConfig::defaults_avatar_1_5(),
